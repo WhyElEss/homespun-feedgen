@@ -22,6 +22,15 @@ if (!FILTERS) {
   console.error('FEEDGEN_FILTERS_PATH must be set — run this as `yarn testAdminWrite`')
   process.exit(1)
 }
+// Nothing here may depend on the network, so nothing here may reach it: the
+// requests the panel itself would make fail at once.
+const realFetch = globalThis.fetch
+globalThis.fetch = (async (input: any, init?: any) => {
+  const url = String(input?.url ?? input)
+  if (url.startsWith('http://127.0.0.1:')) return realFetch(input, init)
+  throw new TypeError('fetch failed (the test has no network)')
+}) as typeof fetch
+
 const PASSWORD = 'correct horse battery staple'
 
 const baseConfig = () => ({
@@ -58,7 +67,7 @@ const post = (uri: string, handle: string, text: string): StoredPost => {
   }
 }
 
-const mount = async (writable: boolean, db?: any, delDb?: any) => {
+const mount = async (writable: boolean, db?: any, delDb?: any, identity?: any) => {
   const auth = createAdminAuth({ passwordHash: await hashPassword(PASSWORD) })
   const app = express()
   app.use(
@@ -66,6 +75,7 @@ const mount = async (writable: boolean, db?: any, delDb?: any) => {
     createAdminRouter({
       auth,
       writable,
+      identity,
       lab: db
         ? (feed, filters, refresh) => measureCandidate(db, feed, filters, { refresh })
         : undefined,
@@ -92,7 +102,7 @@ const mount = async (writable: boolean, db?: any, delDb?: any) => {
     })
     return { status: r.status, body: (await r.json()) as any }
   }
-  return { call, close: () => server.close() }
+  return { call, url, cookie, close: () => server.close() }
 }
 
 const onDisk = () => JSON.parse(fs.readFileSync(FILTERS, 'utf8'))
@@ -116,6 +126,72 @@ const run = async () => {
       '...saying why: the edit would be overwritten',
       /overwritten|undone/i.test(String(put.body.error)),
     )
+    close()
+  }
+
+  console.log('\n── how big a request may be')
+  {
+    const { call, url, close } = await mount(true, undefined, undefined, {
+      publisherDid: 'did:plc:p', serviceDid: 'did:plc:s',
+      hostname: 'feed.example.com', subscriptionEndpoint: 'wss://x',
+    })
+    // A 1,000,000-byte avatar, the most the lexicon allows, is 1.33 MB as
+    // base64. It used to be refused as "malformed" by the 1 MB parser in front.
+    const avatarBase64 = 'A'.repeat(1_333_336)
+    const avatar = await call('/feed/coffee/record', { body: { avatarBase64 } })
+    check('the largest avatar the lexicon allows gets to its route',
+      avatar.status === 400 && /app password/.test(String(avatar.body.error)), `${avatar.status} ${avatar.body.error}`)
+    const wizard = await call('/feeds', { body: { avatarBase64 } })
+    check('...in the new-feed wizard too', /app password/.test(String(wizard.body.error)), String(wizard.body.error))
+
+    const stranger = await fetch(`${url}/feed/coffee/record`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"broken',
+    })
+    check('a stranger is turned away before the body is read', stranger.status === 401, String(stranger.status))
+
+    for (const [p, size] of [['/filters/validate', 1_200_000], ['/feeds', 4_300_000]] as const) {
+      const big = await call(p, { body: { pad: 'x'.repeat(size) } })
+      check(`too big for ${p} says so`, big.status === 413 && /too large/.test(String(big.body.error)),
+        `${big.status} ${big.body.error}`)
+    }
+    const broken = await fetch(`${url}/api/login`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"broken',
+    })
+    check('a malformed body is still called malformed',
+      broken.status === 400 && /malformed/.test(((await broken.json()) as any).error))
+    close()
+  }
+
+  console.log('\n── an edit that would stall the service is refused')
+  {
+    const { call, close } = await mount(true)
+    const got = await call('/filters')
+    const evil: any = baseConfig()
+    evil.feeds.coffee.excludePatterns.push({ pattern: '(a+)+$' })
+    const t0 = Date.now()
+    const put = await call('/filters', { method: 'PUT', body: { filters: evil, expectedDigest: got.body.digest } })
+    check('a pattern that backtracks without end is not saved', put.status === 400, `${put.status} in ${Date.now() - t0}ms`)
+    check('...naming it', String(put.body.error).includes('(a+)+$'), String(put.body.error))
+    check('...and the file is untouched', JSON.stringify(onDisk()) === JSON.stringify(baseConfig()))
+
+    const typo: any = baseConfig()
+    typo.feeds.coffee.excludePattern = typo.feeds.coffee.excludePatterns
+    const refused = await call('/filters', { method: 'PUT', body: { filters: typo, expectedDigest: got.body.digest } })
+    check('a misspelt key is refused', refused.status === 400 && String(refused.body.error).includes('excludePattern'),
+      String(refused.body.error))
+    close()
+  }
+
+  console.log('\n── a damaged link')
+  {
+    const { call, close } = await mount(true)
+    for (const [p, input] of [
+      ['/resolve/post', 'https://bsky.app/profile/%E0%A4%A/post/abc'],
+      ['/resolve/list', 'https://bsky.app/profile/%E0%A4%A/lists/abc'],
+    ]) {
+      const r = await call(p, { body: { input } })
+      check(`${p} says the link is damaged`, r.status === 400 && /damaged/.test(String(r.body.error)), String(r.body.error))
+    }
     close()
   }
 
@@ -411,6 +487,11 @@ const run = async () => {
     delete process.env.FEEDGEN_SQLITE_LOCATION
   }
 
+  // Anything written beside the database must be gone too: two runs in one
+  // container used to read each other's dumps.
+  for (const f of fs.readdirSync(path.dirname(FILTERS))) {
+    if (/^purged-.*\.json$/.test(f)) fs.rmSync(path.join(path.dirname(FILTERS), f))
+  }
   fs.rmSync(FILTERS, { force: true })
   fs.rmSync(path.join(path.dirname(FILTERS), 'filters-backups'), {
     recursive: true,

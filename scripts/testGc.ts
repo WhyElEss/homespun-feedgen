@@ -1,7 +1,7 @@
 // Exercises the retention logic against a throwaway database.
 // Usage: ts-node scripts/testGc.ts
 import { createDb, migrateToLatest } from '../src/db'
-import { pruneFeed } from '../src/gc'
+import { pruneFeed, pruneOrphans } from '../src/gc'
 import fs from 'node:fs'
 
 const TMP = '/tmp/gc-test.sqlite'
@@ -90,6 +90,30 @@ const run = async () => {
   await pruneFeed(db, 'shortWindow', { type: 'hours', value: 72 })
   check('pruned from the short-window feed', await count('shortWindow'), 0)
   check('still present in the long-window feed', await count('longWindow'), 1)
+
+  // ── a feed that is no longer in the config ────────────────────────────
+  console.log('\n── a feed taken out of the config')
+  {
+    const HOUR = 3600_000
+    const t0 = Date.now()
+    const live = new Set(['longWindow', 'aged', 'obscura', 'other', 'shortWindow'])
+    await db.insertInto('post').values([
+      { uri: 'at://orphan/1', cid: 'c', indexedAt: iso(0), feed: 'removed' },
+      { uri: 'at://orphan/2', cid: 'c', indexedAt: iso(500 * HOUR), feed: 'removed' },
+    ]).execute()
+    await pruneOrphans(db, live, t0)
+    check('keeps its posts for now, in case it was a mistake', await count('removed'), 2)
+    await pruneOrphans(db, live, t0 + 71 * HOUR)
+    check('...for three days', await count('removed'), 2)
+    await pruneOrphans(db, new Set([...live, 'removed']), t0 + 72 * HOUR)
+    await pruneOrphans(db, live, t0 + 73 * HOUR)
+    check('...counted afresh if it was put back meanwhile', await count('removed'), 2)
+    await pruneOrphans(db, live, t0 + 146 * HOUR)
+    check('then they go', await count('removed'), 0)
+    check('and the other feeds are untouched', await count('obscura'), 500)
+    await pruneOrphans(db, new Set(), t0 + 1000 * HOUR)
+    check('an empty config removes nothing', await count('obscura'), 500)
+  }
 
   await db.destroy()
   fs.rmSync(TMP, { force: true })

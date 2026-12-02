@@ -1,3 +1,4 @@
+import { InvalidRequestError } from '@atproto/xrpc-server'
 import { QueryParams } from '../lexicon/types/app/bsky/feed/getFeedSkeleton'
 import { SkeletonFeedPost } from '../lexicon/types/app/bsky/feed/defs'
 import { AppContext, AlgoHandler } from '../config'
@@ -8,6 +9,17 @@ import { getFeedConfig } from '../filter'
 // handed through to the AppView, which turns it into #reasonPin — that is what
 // draws the "Pinned" badge in the client.
 const REASON_PIN = { $type: 'app.bsky.feed.defs#skeletonReasonPin' }
+
+// <milliseconds>::<cid>. The cid is what tells apart posts of one millisecond,
+// which a page boundary may fall between. A cursor without it was handed out
+// by an earlier version and is still honoured.
+const CURSOR_RE = /^(\d{1,15})(?:::([A-Za-z0-9-]+))?$/
+
+const parseCursor = (cursor: string): { time: string; cid?: string } => {
+  const m = CURSOR_RE.exec(cursor)
+  if (!m) throw new InvalidRequestError('malformed cursor', 'InvalidCursor')
+  return { time: new Date(Number(m[1])).toISOString(), cid: m[2] }
+}
 
 // One handler per feed. Every feed this instance serves is recency-sorted
 // over its own slice of the shared `post` table, so a single factory covers
@@ -67,8 +79,15 @@ export const makeHandler =
     }
 
     if (params.cursor) {
-      const timeStr = new Date(parseInt(params.cursor, 10)).toISOString()
-      builder = builder.where('post.indexedAt', '<', timeStr)
+      const { time, cid } = parseCursor(params.cursor)
+      builder = builder.where((eb) =>
+        cid === undefined
+          ? eb('post.indexedAt', '<', time)
+          : eb.or([
+              eb('post.indexedAt', '<', time),
+              eb.and([eb('post.indexedAt', '=', time), eb('post.cid', '<', cid)]),
+            ]),
+      )
     }
     const res = await builder.execute()
 
@@ -82,7 +101,7 @@ export const makeHandler =
     let cursor: string | undefined
     const last = res.at(-1)
     if (last) {
-      cursor = new Date(last.indexedAt).getTime().toString(10)
+      cursor = `${new Date(last.indexedAt).getTime()}::${last.cid}`
     }
 
     return {

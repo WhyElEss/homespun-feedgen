@@ -2,11 +2,12 @@
 // across 30 fresh create-commits from each public instance.
 const WebSocket = require('ws')
 
+// The ones https://bsky.network/docs/jetstream lists, as in src/adminJetstream.ts.
 const INSTANCES = [
+  'wss://jetstream.us-east.bsky.network',
+  'wss://jetstream.us-west.bsky.network',
   'wss://jetstream2.us-east.bsky.network',
-  'wss://jetstream1.us-east.bsky.network',
   'wss://jetstream1.us-west.bsky.network',
-  'wss://jetstream2.us-west.bsky.network',
 ]
 
 const probe = (host) =>

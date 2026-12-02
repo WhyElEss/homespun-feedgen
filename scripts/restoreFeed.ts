@@ -1,8 +1,7 @@
 import dotenv from 'dotenv'
 import fs from 'node:fs'
-import readline from 'node:readline/promises'
-import { stdin, stdout } from 'node:process'
-import { AtpAgent } from '@atproto/api'
+import { findFeedRecord, putFeedRecord, refreshRestorePair, sniffMime } from '../src/adminPds'
+import { signIn } from './signIn'
 
 // Recreates a feed record that was deleted — e.g. by SkyFeed, which deletes
 // the live record both when you press "unpublish" AND when you remove the
@@ -11,9 +10,10 @@ import { AtpAgent } from '@atproto/api'
 // Writing to the SAME rkey restores the original AT-URI, so every saved-feed
 // reference and every like reattaches (the AppView aggregates by URI).
 //
-// displayName, description and createdAt come from the backup. The record is
-// recreated already pointing at OUR service, with no skyfeedBuilder, so there
-// is no second write and SkyFeed cannot manage it again.
+// Everything in the backup comes back, createdAt included, except the two
+// things that made it somebody else's: the record is recreated already pointing
+// at OUR service, with no skyfeedBuilder, so there is no second write and
+// SkyFeed cannot manage it again.
 //
 // Deleting a record also drops its avatar blob from the PDS, so the avatar is
 // re-uploaded from a local copy.
@@ -36,8 +36,9 @@ const run = async () => {
     throw new Error('FEEDGEN_SERVICE_DID / FEEDGEN_PUBLISHER_DID missing in .env')
   }
 
-  const backupPath = `/data/feed-record-backup-${rkey}.json`
-  const avatarPath = `/data/feed-avatar-${rkey}.bin`
+  const dir = process.env.FEEDGEN_DATA_DIR ?? '/data'
+  const backupPath = `${dir}/feed-record-backup-${rkey}.json`
+  const avatarPath = `${dir}/feed-avatar-${rkey}.bin`
 
   const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8')) as {
     value: Record<string, any>
@@ -62,89 +63,36 @@ const run = async () => {
   console.log(`  service did: ${serviceDid} (ours — not SkyFeed)`)
   console.log(`  avatar:      ${wantsAvatar ? `${avatarPath} (${avatarMime})` : 'none'}`)
 
-  const rl = readline.createInterface({ input: stdin, output: stdout })
-  const handle = await rl.question('\nBluesky handle: ')
-  const password = await rl.question('App password: ')
+  const { agent, ask, close } = await signIn()
 
-  const agent = new AtpAgent({ service: 'https://bsky.social' })
-  try {
-    await agent.login({ identifier: handle.trim(), password })
-  } catch (err: any) {
-    if (err?.error !== 'AuthFactorTokenRequired') throw err
-    const token = await rl.question('Email 2FA code: ')
-    await agent.login({
-      identifier: handle.trim(),
-      password,
-      authFactorToken: token.trim(),
-    })
-  }
-
-  // Refuse to clobber a record that came back on its own
-  let exists = false
-  try {
-    await agent.com.atproto.repo.getRecord({
-      repo: publisherDid,
-      collection: 'app.bsky.feed.generator',
-      rkey,
-    })
-    exists = true
-  } catch {
-    // RecordNotFound — good, that is what we are fixing
-  }
-  if (exists) {
-    rl.close()
+  // Refuse to clobber a record that came back on its own. Only the PDS saying
+  // there is none counts: a failed read is not an empty place.
+  if (await findFeedRecord(publisherDid, rkey, agent)) {
+    close()
     throw new Error(`Record ${rkey} already exists — nothing to restore. Aborting.`)
   }
 
-  const confirmed = await rl.question(`Type the rkey (${rkey}) to restore: `)
-  rl.close()
+  const confirmed = await ask(`Type the rkey (${rkey}) to restore: `)
+  close()
   if (confirmed.trim() !== rkey) {
     console.log('Aborted, nothing written.')
     return
   }
 
-  const record: Record<string, unknown> = {
-    $type: 'app.bsky.feed.generator',
-    did: serviceDid,
-    displayName: v.displayName,
-    description: v.description,
-    createdAt,
-  }
+  const record: Record<string, any> = { ...v, $type: 'app.bsky.feed.generator', did: serviceDid }
+  delete record.skyfeedBuilder
+  delete record.avatar
 
+  let bytes: Buffer | undefined
   if (wantsAvatar) {
-    const bytes = fs.readFileSync(avatarPath)
-    const uploaded = await agent.com.atproto.repo.uploadBlob(bytes, {
-      encoding: avatarMime ?? 'image/png',
-    })
+    bytes = fs.readFileSync(avatarPath)
+    const uploaded = await agent.com.atproto.repo.uploadBlob(bytes, { encoding: sniffMime(bytes) })
     record.avatar = uploaded.data.blob
     console.log(`Avatar re-uploaded (${bytes.length} bytes)`)
   }
 
-  // The PDS has returned a bare 500 on this write before, with a payload it
-  // had no reason to reject. Retry a few times on 5xx; anything else (a real
-  // validation error, auth failure) is raised immediately.
-  const put = async () => {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        await agent.com.atproto.repo.putRecord({
-          repo: publisherDid,
-          collection: 'app.bsky.feed.generator',
-          rkey,
-          record,
-        })
-        return
-      } catch (err: any) {
-        const status = err?.status ?? 0
-        if (status < 500 || attempt >= 4) throw err
-        const wait = attempt * 2000
-        console.log(
-          `putRecord failed with HTTP ${status} (attempt ${attempt}/4) — retrying in ${wait / 1000}s`,
-        )
-        await new Promise((r) => setTimeout(r, wait))
-      }
-    }
-  }
-  await put()
+  const written = await putFeedRecord(agent, publisherDid, rkey, record, null)
+  refreshRestorePair(rkey, written, record, bytes)
 
   console.log('\nRestored, and already pointing at our feed generator.')
   console.log(

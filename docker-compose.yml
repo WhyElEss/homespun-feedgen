@@ -10,7 +10,16 @@ services:
     volumes:
       - ./data:/data
     ports:
-      - "3000:3000"   # optional: LAN debugging
+      # This machine only. The tunnel reaches the service by name over the
+      # Docker network and does not use this; published to the LAN it would be a
+      # way past the tunnel, where a visitor's address can be made up.
+      - "127.0.0.1:3000:3000"
+    logging: &logging
+      # Docker keeps container logs forever unless told otherwise.
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   cloudflared-feedgen:
     image: cloudflare/cloudflared:latest
@@ -19,5 +28,6 @@ services:
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+    logging: *logging
     depends_on:
       - feedgen

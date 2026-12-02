@@ -1,18 +1,17 @@
 import dotenv from 'dotenv'
 import fs from 'node:fs'
-import readline from 'node:readline/promises'
-import { stdin, stdout } from 'node:process'
-import { AtpAgent } from '@atproto/api'
+import { getFeedRecord, updateFeedRecord } from '../src/adminPds'
+import { signIn } from './signIn'
 
 // Replaces a feed record's description in place. Everything else — did,
 // displayName, avatar, createdAt — is carried over untouched, and the AT-URI
 // never changes, so likes and subscribers are unaffected.
 //
-// Safety: backs the record up before writing, uses swapRecord so a concurrent
-// edit fails the write instead of being clobbered, retries 5xx (the PDS does
-// return the occasional bare 500 on a payload it has no reason to reject), and
-// checks the text against the lexicon's grapheme and byte limits before asking
-// for a password.
+// Safety: the write is the admin page's own — the record is copied to
+// record-backup-<stamp>/ first, swapRecord makes a concurrent edit fail the
+// write instead of being clobbered, 5xx is retried (the PDS does return the
+// occasional bare 500 on a payload it has no reason to reject) — and the text
+// is checked against the lexicon's limits before asking for a password.
 //
 // NOTE: this changes the description and nothing else. It is NOT a way to move
 // a feed up in feed search. A putRecord update does make the AppView reingest
@@ -40,7 +39,7 @@ const run = async () => {
   const publisherDid = process.env.FEEDGEN_PUBLISHER_DID
   if (!publisherDid) throw new Error('FEEDGEN_PUBLISHER_DID missing in .env')
 
-  const path = `/data/feed-description-${rkey}.txt`
+  const path = `${process.env.FEEDGEN_DATA_DIR ?? '/data'}/feed-description-${rkey}.txt`
   if (!fs.existsSync(path)) throw new Error(`${path} not found`)
   // A trailing newline from an editor is not part of the description.
   const next = fs.readFileSync(path, 'utf8').replace(/\n+$/, '')
@@ -52,38 +51,14 @@ const run = async () => {
     throw new Error('description exceeds the lexicon limits — refusing to write')
   }
 
-  const rl = readline.createInterface({ input: stdin, output: stdout })
-  const handle = await rl.question('Bluesky handle: ')
-  const password = await rl.question('App password: ')
+  const { agent, ask, close } = await signIn()
 
-  const agent = new AtpAgent({ service: 'https://bsky.social' })
-  try {
-    await agent.login({ identifier: handle.trim(), password })
-  } catch (err: any) {
-    if (err?.error !== 'AuthFactorTokenRequired') throw err
-    const token = await rl.question('Email 2FA code: ')
-    await agent.login({
-      identifier: handle.trim(),
-      password,
-      authFactorToken: token.trim(),
-    })
-  }
-
-  const existing = await agent.com.atproto.repo.getRecord({
-    repo: publisherDid,
-    collection: 'app.bsky.feed.generator',
-    rkey,
-  })
-  const record = existing.data.value as Record<string, any>
-
-  const backupPath = `/data/feed-record-backup-${rkey}.json`
-  fs.writeFileSync(backupPath, JSON.stringify(existing.data, null, 2))
-  console.log(`\nBacked up to ${backupPath}`)
+  const record = (await getFeedRecord(publisherDid, rkey, agent)).value
   console.log(`Feed: ${record.displayName} (${rkey})`)
 
   if (record.description === next) {
     console.log('\nThe description is already exactly this — nothing to write.')
-    rl.close()
+    close()
     return
   }
 
@@ -92,33 +67,15 @@ const run = async () => {
   console.log('\n+++ new +++')
   console.log(next)
 
-  const confirmed = await rl.question(`\nType the rkey (${rkey}) to write: `)
-  rl.close()
+  const confirmed = await ask(`\nType the rkey (${rkey}) to write: `)
+  close()
   if (confirmed.trim() !== rkey) {
     console.log('Aborted, nothing written.')
     return
   }
 
-  record.description = next
-
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await agent.com.atproto.repo.putRecord({
-        repo: publisherDid,
-        collection: 'app.bsky.feed.generator',
-        rkey,
-        record,
-        swapRecord: existing.data.cid, // fail rather than clobber a concurrent edit
-      })
-      break
-    } catch (err: any) {
-      const status = err?.status ?? 0
-      if (status < 500 || attempt >= 4) throw err
-      const wait = attempt * 2000
-      console.log(`putRecord failed with HTTP ${status} (attempt ${attempt}/4) — retrying in ${wait / 1000}s`)
-      await new Promise((r) => setTimeout(r, wait))
-    }
-  }
+  const { backup } = await updateFeedRecord(agent, publisherDid, rkey, { description: next })
+  if (backup) console.log(`\nThe record as it was: ${backup}`)
 
   console.log('\nWritten. The AppView serves the new description within a few minutes.')
   console.log(

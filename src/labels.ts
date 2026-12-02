@@ -1,5 +1,7 @@
 import WebSocket from 'ws'
 import { Frame } from '@atproto/xrpc-server'
+import { request } from './http'
+import { backoffDelay } from './backoff'
 import { Database } from './db'
 
 // Labels from Bluesky's moderation service, for the feeds that choose to hide
@@ -132,7 +134,7 @@ export const checkNewPosts = async (
   opts: { now?: number; fetchImpl?: FetchLike; minAgeMs?: number } = {},
 ): Promise<{ checked: number; labelled: number }> => {
   const now = opts.now ?? Date.now()
-  const fetchImpl: FetchLike = opts.fetchImpl ?? (fetch as unknown as FetchLike)
+  const fetchImpl: FetchLike = opts.fetchImpl ?? ((url) => request(url))
   const cutoff = new Date(now - (opts.minAgeMs ?? CHECK_MIN_AGE_MS)).toISOString()
 
   // Newest first: those are the posts at the top of a feed.
@@ -150,7 +152,21 @@ export const checkNewPosts = async (
 
   let checked = 0
   let labelled = 0
+  let failure: unknown
   for (const part of chunk(rows.map((r) => r.uri), CHECK_BATCH)) {
+    // A batch that fails must not stand in front of the ones behind it.
+    try {
+      labelled += await askAbout(part)
+    } catch (err) {
+      failure = err
+      continue
+    }
+    checked += part.length
+  }
+  if (failure) throw failure
+  return { checked, labelled }
+
+  async function askAbout(part: string[]): Promise<number> {
     const labels: Label[] = []
     let cursor: string | undefined
     for (;;) {
@@ -166,16 +182,15 @@ export const checkNewPosts = async (
       if (page.length < QUERY_LIMIT || !body.cursor || body.cursor === cursor) break
       cursor = body.cursor
     }
-    labelled += await applyLabels(db, labels)
+    const changed = await applyLabels(db, labels)
     const at = new Date(now).toISOString()
     await db
       .insertInto('label_check')
       .values(part.map((uri) => ({ uri, checkedAt: at })))
       .onConflict((oc) => oc.doNothing())
       .execute()
-    checked += part.length
+    return changed
   }
-  return { checked, labelled }
 }
 
 // Labels and checks whose post is gone, and labels past their expiry. Posts
@@ -282,6 +297,7 @@ export const LABEL_IDLE_TIMEOUT_MS = 5 * 60_000
 const IDLE_CHECK_INTERVAL_MS = 30_000
 const PING_INTERVAL_MS = 30_000
 const HANDSHAKE_TIMEOUT_MS = 30_000
+const MAX_ATTEMPTS_PER_FRAME = 3
 
 export class LabelSubscription {
   private ws?: WebSocket
@@ -289,6 +305,10 @@ export class LabelSubscription {
   private savedCursor?: number
   private lastMessageAt = 0
   private checking = false
+  private attempts = 0
+  private failures = new Map<number, number>()
+  private stopped = false
+  private timers: NodeJS.Timeout[] = []
 
   constructor(public db: Database, public service: string = LABELER_URL) {}
 
@@ -302,18 +322,25 @@ export class LabelSubscription {
     this.savedCursor = row?.cursor
     this.connect(reconnectDelay)
 
-    setInterval(() => {
+    const every = (ms: number, f: () => void) => this.timers.push(setInterval(f, ms))
+    every(CURSOR_SAVE_INTERVAL_MS, () => {
       this.saveCursor().catch((err) => console.error('labels: failed to save cursor', err))
-    }, CURSOR_SAVE_INTERVAL_MS)
-    setInterval(() => this.check(), CHECK_INTERVAL_MS)
-    setInterval(() => {
+    })
+    every(CHECK_INTERVAL_MS, () => this.check())
+    every(PRUNE_INTERVAL_MS, () => {
       pruneLabels(this.db).catch((err) => console.error('labels: prune failed', err))
-    }, PRUNE_INTERVAL_MS)
-    setInterval(() => this.checkAlive(), IDLE_CHECK_INTERVAL_MS)
-    setInterval(() => {
+    })
+    every(IDLE_CHECK_INTERVAL_MS, () => this.checkAlive())
+    every(PING_INTERVAL_MS, () => {
       if (this.ws?.readyState === WebSocket.OPEN) this.ws.ping()
-    }, PING_INTERVAL_MS)
+    })
     this.check()
+  }
+
+  stop() {
+    this.stopped = true
+    for (const t of this.timers) clearInterval(t)
+    this.ws?.terminate()
   }
 
   // Never two at once: a first run over a full database takes a while, and the
@@ -344,7 +371,7 @@ export class LabelSubscription {
     return true
   }
 
-  private async saveCursor() {
+  async saveCursor() {
     const cursor = this.cursor
     if (cursor === undefined || cursor === this.savedCursor) return
     await this.db
@@ -367,17 +394,33 @@ export class LabelSubscription {
     ws.on('open', () => {
       if (this.ws === ws) state.connected = true
     })
+    // In order and one at a time, for the same reason as the posts: the cursor
+    // may only move past a frame that has been written down.
+    let queue = Promise.resolve()
+    let abandoned = false
     ws.on('message', (data) => {
-      this.handleFrame(data as Buffer).catch((err) =>
-        console.error('labels: could not handle frame', err),
-      )
+      this.lastMessageAt = Date.now()
+      queue = queue.then(async () => {
+        if (abandoned || this.ws !== ws) return
+        try {
+          await this.handleFrame(data as Buffer)
+          this.attempts = 0
+        } catch (err) {
+          console.error('labels: could not handle frame', err)
+          abandoned = true
+          ws.terminate()
+        }
+      })
     })
     ws.on('error', (err) => console.error('labels: socket error', err))
     ws.on('close', () => {
-      if (this.ws !== ws) return
+      if (this.ws !== ws || this.stopped) return
       state.connected = false
-      console.warn(`labels: disconnected, retrying in ${reconnectDelay}ms`)
-      setTimeout(() => this.connect(reconnectDelay), reconnectDelay)
+      const delay = backoffDelay(reconnectDelay, this.attempts++)
+      console.warn(`labels: disconnected, retrying in ${delay}ms`)
+      setTimeout(() => {
+        if (!this.stopped) this.connect(reconnectDelay)
+      }, delay)
     })
   }
 
@@ -387,6 +430,14 @@ export class LabelSubscription {
     const frame = Frame.fromBytes(bytes)
     if (frame.isError()) {
       console.error(`labels: stream error ${frame.code}: ${frame.message ?? ''}`)
+      // The labeler's count is behind ours: it was reset. Our place in it means
+      // nothing any more, so start from now and ask about every stored post.
+      if (frame.code === 'FutureCursor') {
+        this.cursor = undefined
+        this.savedCursor = undefined
+        await this.db.deleteFrom('label_state').where('service', '=', this.service).execute()
+        await this.db.deleteFrom('label_check').execute()
+      }
       return
     }
     if (frame.type === '#info') {
@@ -405,8 +456,19 @@ export class LabelSubscription {
     const body = frame.body as { seq: number; labels: Label[] }
     if (Array.isArray(body.labels) && body.labels.length) {
       state.lastLabelAt = Date.now()
-      await applyLabels(this.db, body.labels)
+      try {
+        await applyLabels(this.db, body.labels)
+      } catch (err) {
+        const count = (this.failures.get(body.seq) ?? 0) + 1
+        if (this.failures.size > 1000) this.failures.clear()
+        this.failures.set(body.seq, count)
+        if (count < MAX_ATTEMPTS_PER_FRAME) throw err
+        // Not if the database takes nothing at all — see subscription.ts.
+        this.savedCursor = undefined
+        await this.saveCursor()
+        console.error(`labels: giving up on frame ${body.seq}`, err)
+      }
     }
-    if (typeof body.seq === 'number') this.cursor = body.seq
+    if (typeof body.seq === 'number' && body.seq > (this.cursor ?? -1)) this.cursor = body.seq
   }
 }

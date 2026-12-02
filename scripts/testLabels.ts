@@ -232,6 +232,22 @@ const run = async () => {
     check('a labeler outage is reported', threw, true)
     check('and the post it could not ask about stays unchecked', await uncheckedCount(db), 1)
 
+    // One bad batch used to stop the run, so everything older than it waited
+    // for as long as it stayed bad.
+    const db3 = await fresh()
+    await store(db3, 'feedA', Array.from({ length: 60 }, (_, i) => `b${i}`), 10 * 60_000)
+    let batch = 0
+    let err3 = ''
+    await checkNewPosts(db3, {
+      now: NOW,
+      fetchImpl: async () =>
+        batch++ === 0
+          ? { ok: false, status: 500, json: async () => ({}) }
+          : { ok: true, status: 200, json: async () => ({ labels: [] }) },
+    }).catch((e) => { err3 = String(e) })
+    check('a batch that fails does not stop the others', await uncheckedCount(db3), 50)
+    check('...and is still reported', err3.includes('500'), true)
+
     // Paging: a full page means ask again with the cursor.
     const db2 = await fresh()
     await store(db2, 'feedA', ['busy'])
@@ -280,8 +296,28 @@ const run = async () => {
     check('a #labels frame writes the label', await storedLabelsFor(db, uri('live'), NOW), ['porn'])
     check('and moves the cursor', (sub as any).cursor, 42)
 
-    await sub.handleFrame(new ErrorFrame({ error: 'FutureCursor', message: 'x' }).toBytes())
+    await sub.handleFrame(new ErrorFrame({ error: 'ConsumerTooSlow', message: 'x' }).toBytes())
     check('an error frame is survived', (sub as any).cursor, 42)
+
+    await sub.handleFrame(frame({ seq: 41, labels: [] }, '#labels'))
+    check('an older frame does not move the cursor back', (sub as any).cursor, 42)
+
+    const realSelect = db.selectFrom.bind(db)
+    ;(db as any).selectFrom = () => { throw new Error('disk I/O error') }
+    let threw = false
+    await sub.handleFrame(frame({ seq: 43, labels: [lab(uri('live'), 'spam')] }, '#labels')).catch(() => { threw = true })
+    ;(db as any).selectFrom = realSelect
+    check('labels that could not be written are reported', threw, true)
+    check('...and the cursor stays in front of them', (sub as any).cursor, 42)
+
+    // The labeler counts from lower than we remember: it was reset. Carrying
+    // on asking from there gets the same refusal for ever.
+    await (sub as any).saveCursor()
+    await sub.handleFrame(new ErrorFrame({ error: 'FutureCursor', message: 'x' }).toBytes())
+    check('a cursor the labeler does not know yet is dropped', (sub as any).cursor, undefined)
+    check('...on disk too', (await db.selectFrom('label_state').selectAll().execute()).length, 0)
+    check('...and every stored post is asked about again', await uncheckedCount(db), 1)
+    await db.insertInto('label_check').values({ uri: uri('live'), checkedAt: iso(0) }).execute()
 
     await sub.handleFrame(frame({ name: 'OutdatedCursor', message: 'too old' }, '#info'))
     check('an outdated cursor makes every stored post be asked about again', await uncheckedCount(db), 1)
@@ -326,6 +362,23 @@ const run = async () => {
       check('the feed that hides it says which label', a.hiddenByLabels, ['porn'])
       check('the feed that does not, says nothing', b.hiddenByLabels, [])
       check('matching and hiding stay separate answers', a.wouldIndex, true)
+
+      // A list that will not load used to count as an empty one, so the answer
+      // was a confident "matches" for an author who may well be on it.
+      const LIST = 'at://did:plc:lists/app.bsky.graph.list/one'
+      fs.writeFileSync(FILTERS, JSON.stringify({
+        feeds: { feedA: { includePatterns: [{ pattern: 'window' }], excludeListUri: LIST } },
+      }))
+      loadFiltersOnce()
+      const answerPosts = global.fetch
+      ;(global as any).fetch = async (url: string) =>
+        String(url).includes('getList')
+          ? { ok: false, status: 502, json: async () => ({}) }
+          : answerPosts(url as any)
+      const blind = (await explainPost(db, uri('why'))).feeds[0]
+      check('a list that cannot be read is said to be unknown',
+        /could not be loaded/.test(String(blind.reason)), true)
+      check('...and contradicts nothing', blind.disagrees, false)
     } finally {
       global.fetch = origFetch
     }

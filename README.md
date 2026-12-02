@@ -25,6 +25,7 @@ cp .env.example .env        # fill in: hostname, publisher DID, service DID
 chmod 600 .env
 mkdir -p data
 cp filters.example.json data/filters.json   # declare your feeds here
+sudo chown -R 1000:1000 data   # the service runs as uid 1000, not as root
 
 docker compose up -d --build feedgen
 docker compose logs -f feedgen
@@ -123,7 +124,7 @@ Then:
 2. Port your SkyFeed blocks: the positive regex block → `includePatterns`, each inverted block → an entry in `excludePatterns`, a `did` input block → `includeDids`, a "remove by list" block → `excludeListUri`, `firehoseSeconds` → `retention`. Copy each block's `target` onto the pattern. Replies and reposts need nothing (dropped automatically / never indexed).
    **Strip the leading `(?i)`** from SkyFeed patterns — it is Python/Go syntax and a `SyntaxError` in JS under the `u` flag, so the service will not start. The default `iu` flags already make patterns case-insensitive.
 3. Run the stack (steps above, including `setupServiceDid`) and let the database fill for a day — until then SkyFeed keeps serving the feed; there is no downtime window.
-4. Flip the record: `docker compose run --rm feedgen yarn repointFeed <rkey>` — backs up the original to `./data/`, changes only its `did` to your service DID (name, description, avatar, createdAt stay), drops the `skyfeedBuilder` block, and makes you type the rkey before writing.
+4. Flip the record: `docker compose run --rm feedgen yarn repointFeed <rkey>` — copies the original and its avatar to `data/record-backup-<stamp>/`, changes only its `did` to your service DID (name, description, avatar, createdAt stay), drops the `skyfeedBuilder` block, and makes you type the rkey before writing.
 5. Verify: `curl "https://public.api.bsky.app/xrpc/app.bsky.feed.getFeedGenerator?feed=at://<did>/app.bsky.feed.generator/<rkey>"` → `"isOnline": true, "isValid": true`, likeCount intact.
 6. Leave the feed alone in SkyFeed. Do not tidy it up.
 
@@ -133,7 +134,7 @@ If the record does get deleted anyway:
 docker compose run --rm feedgen yarn restoreFeed <rkey>
 ```
 
-It recreates the record at the same rkey from `data/feed-record-backup-<rkey>.json`, re-uploads the avatar from `data/feed-avatar-<rkey>.bin`, and points it at your service in the same write. Subscribers' pins and likes live in *their* repos and survive the outage — move fast and most of the audience never notices. Expect feed *search* to take longer to recover than the feed itself.
+It recreates the record at the same rkey from `data/feed-record-backup-<rkey>.json`, re-uploads the avatar from `data/feed-avatar-<rkey>.bin`, carries over everything else the record held, and points it at your service in the same write. It writes only where the PDS says there is no record. Subscribers' pins and likes live in *their* repos and survive the outage — move fast and most of the audience never notices. Expect feed *search* to take longer to recover than the feed itself.
 
 ## Filters
 
@@ -152,6 +153,7 @@ Per feed:
 | `includeDids` | author allowlist — a feed of everything one or more accounts post. Works alone (no patterns needed) or together with them |
 | `excludeListUri` | optional `at://` URI of a Bluesky list; members' posts are dropped (refreshed hourly; feeds sharing a list share the fetch) |
 | `gifPosts`, `quotePosts`, `selfLabeledPosts` | `allow` \| `exclude` \| `only` |
+| `mediaPosts` | `allow` (default) \| `exclude` \| `only` — posts carrying the author's own pictures or video. A link preview does not count, and neither does a GIF from the picker, which is one |
 | `bridgedPosts` | `allow` (default) \| `exclude` \| `only` — posts federated in from the fediverse by [Bridgy Fed](https://fed.brid.gy). Detected on the record, which stamps `bridgyOriginalUrl`/`bridgyOriginalText`, **not** on the handle: the filter never sees a handle, and a bridge whose handle fails to resolve appears as `handle.invalid` rather than `<user>.<instance>.ap.brid.gy` |
 | `moderationLabels` | optional list of label values, e.g. `["porn", "sexual"]` — posts that **Bluesky's moderation service** has labelled with any of them are not served. See [Moderation labels](#moderation-labels) |
 | `pinnedPost` | optional `at://` URI of a post to serve first, with the client's **Pinned** badge — see below |
@@ -168,13 +170,15 @@ Each pattern is `{ "pattern": "...", "target": "...", "flags": "iu", "comment": 
 
 A feed needs at least one `includePattern` or one `includeDid`; one with neither is refused rather than matched against the whole firehose. Replies are always dropped. A post matching several feeds is stored once per feed, so each feed's retention prunes independently.
 
+A key that is not in this table, on a feed or on a pattern, is refused when the file is saved from `/admin` and named in the log when it is edited by hand — a misspelt `excludePattern` used to be ignored in silence. Keys starting with `_` are notes and may hold anything. Saving from `/admin` also runs every changed pattern against text built to make a bad one stall, and refuses one that does: it would stall the ingest too.
+
 Adding or removing a **feed** requires a restart (the routing table is built at startup); editing an existing feed's config is picked up live. The service warns in the log if a hot reload introduces a feed it cannot route.
 
 Test a config without touching the service:
 
 ```bash
 yarn test:filters                      # runs against filters.example.json
-FEEDGEN_FILTERS_PATH=./data/filters.json yarn test:filters   # ...or your real one
+FEEDGEN_FILTERS_PATH=./data/filters.json npx ts-node scripts/testFilter.ts   # ...or your real one
 yarn test:gc                           # retention logic, throwaway database
 yarn test:pinned                       # pinned post, throwaway database
 yarn test:labels                       # moderation labels, in-memory database, no network
@@ -242,8 +246,15 @@ docker compose run --rm feedgen yarn whyNot "https://bsky.app/profile/<handle>/p
 # (host cron, every 5 min; see the notes below before enabling)
 */5 * * * * NTFY_TOPIC=your-topic /bin/bash /path/to/cron-tasks/auto-purge.sh
 
+# say so when the feed's public address stops answering
+# (cron on a DIFFERENT machine: a box that is down cannot report it)
+*/5 * * * * NTFY_TOPIC=your-topic WATCH_URL=https://feed.example.com/xrpc/app.bsky.feed.describeFeedGenerator /bin/bash /path/to/cron-tasks/watch-feed.sh
+
+# keep a standby box in step: filters.json, and posts deleted by hand
+*/10 * * * * STANDBY=user@standby.example STANDBY_KEY=/path/to/key /bin/bash /path/to/cron-tasks/sync-standby.sh
+
 # measure a candidate pattern against what a feed already holds, before saving it
-docker compose run --rm feedgen yarn probeCorpus --feed <rkey> --pattern '\\bscreen\\s?shots?\\b'
+docker compose run --rm feedgen yarn probeCorpus --feed <rkey> --pattern '\bscreen\s?shots?\b'
 docker compose run --rm feedgen yarn probeCorpus --feed <rkey> --spec /data/probe.json
 
 # clean junk out of a feed (dry run unless you add --apply)
@@ -303,13 +314,13 @@ docker compose exec feedgen node -e "
 mv data/_bk.sqlite ~/backup.sqlite
 ```
 
-`backupAll.sh` takes everything you would need to rebuild the box: the database (through SQLite's own backup API, so the copy is consistent rather than a torn read of a live file), the project tree **including `.env`**, all of `data/` — filters, logos, avatar blobs, record backups — every feed record as currently published, the service DID's PLC document, the resolved docker state, a generated `RESTORE.md` and a `SHA256SUMS` manifest. The service stays up throughout. It picks the first compose service by default; set `FEEDGEN_SERVICE` if yours is ordered differently, and note it needs root for the parts of `data/` the container wrote as root. **The output contains secrets** — `.env` and the expanded compose config — so keep it somewhere private.
+`backupAll.sh` takes everything you would need to rebuild the box: the database (through SQLite's own backup API, so the copy is consistent rather than a torn read of a live file), the project tree **including `.env`**, all of `data/` — filters, logos, avatar blobs, record backups — every feed record as currently published, the service DID's PLC document, the resolved docker state, a generated `RESTORE.md` and a `SHA256SUMS` manifest. The service stays up throughout. It picks the first compose service by default; set `FEEDGEN_SERVICE` if yours is ordered differently, and note it needs root for any part of `data/` that does not belong to whoever runs it. **The output contains secrets** — `.env` and the expanded compose config — so keep it somewhere private.
 
 ### Editing the config from outside
 
 `validateFilters(raw)` checks a candidate and returns the compiled feeds, or throws with the offending path. `writeFilters(raw)` validates and then persists it — to a temporary file in the same directory, renamed into place, so a reader either sees the old config or the new one and never a half-written file. Hand-editing survives a torn read (the reload just fails and the previous config is kept); something saving on every keystroke would not.
 
-Set `FEEDGEN_ADMIN_PORT` to expose a small read/validate API — `GET /admin/filters`, `POST /admin/filters/validate`. It is a **separate listener** from the feed API, bound to `127.0.0.1` unless you set `FEEDGEN_ADMIN_HOST`, and it does not exist unless you configure the port. Reach it over an SSH tunnel. There is deliberately no write endpoint: writing is available in-process through `writeFilters`, and putting it on HTTP is a decision to take deliberately rather than by accident.
+Set `FEEDGEN_ADMIN_PORT` to expose a small read/validate API — `GET /admin/filters`, `POST /admin/filters/validate`. It is a **separate listener** from the feed API, bound to `127.0.0.1` unless you set `FEEDGEN_ADMIN_HOST`, and it does not exist unless you configure the port. Reach it over an SSH tunnel. It has no write endpoint: writing over HTTP exists only on `/admin`, behind a login.
 
 ### The admin UI
 
@@ -329,12 +340,12 @@ yarn adminPassword        # prompts twice, prints the .env lines
 * **with `FEEDGEN_ADMIN_UI=on` and no valid hash, the service refuses to start.** An unauthenticated admin page on a public hostname is the one failure this must not have, and refusing to boot is the only version of it nobody misses;
 * sessions live server-side, the cookie carries a random token and nothing else, and it is `HttpOnly`, `SameSite=Strict`, scoped to `/admin`, and `Secure` whenever the request arrived over HTTPS;
 * **a sign-in lasts 30 days from the moment it happened**, however much or little it is used — there is no idle timeout, which made every occasional visit a full password-and-code login, and use does not extend it, so a stolen cookie is worth 30 days at most. **Security** lists every signed-in browser with a button to sign any of them out, or all but this one. Sessions are kept in `data/admin-sessions.json` (mode 600) so a rebuild does not sign you out; that file holds a SHA-256 of each token, never the token, because it travels in every backup. A new password hash or a changed `FEEDGEN_ADMIN_TOTP_SECRET` voids every session, and turning two-factor on from the page signs out every other browser;
-* failed logins are rate limited per client address and globally — the global limiter is what still holds when someone reaches the service directly and forges `CF-Connecting-IP`;
+* failed logins are rate limited per client address (per /64 for IPv6) and globally, and an attempt counts from the moment it arrives, so sending many at once buys nothing. The global limit does not apply to an address that is already signed in, so a stranger cannot lock you out of your own page;
 * the page loads no external resource, so its Content-Security-Policy forbids everything but its own inline style and script, and `frame-ancestors 'none'` keeps the login form out of an iframe.
 
 #### Two factors, optionally
 
-**Turn it on from the page**: sign in, go to **Security**, press *Set up two-factor*, add the secret to your authenticator, and confirm with a code. Ordinary TOTP (RFC 6238), so any app works. It takes effect immediately — no restart — and turning it off again asks for the password *and* a current code, so a hijacked session cannot quietly remove it.
+**Turn it on from the page**: sign in, go to **Security**, press *Set up two-factor*, add the secret to your authenticator, and confirm with a code. Ordinary TOTP (RFC 6238), so any app works. It takes effect immediately — no restart — and turning it off again asks for the password *and* a current code, so a hijacked session cannot quietly remove it, and those attempts are limited like a login.
 
 That secret lives in `data/admin-totp.json` (mode 600), not in `.env`, and the difference is deliberate. The **password** must exist before the service is ever public: set through a UI, a fresh install would offer an unprotected setup page on a public hostname and whoever found it first would own the box. A **second** factor has no such window — only someone already signed in can add one — so it can be a button, and therefore has to live where the container can write. `data/` is mounted; `.env` is not.
 
@@ -351,7 +362,7 @@ The QR costs one dependency, `qrcode-generator` — chosen because it pulls in *
 Three details that separate a working second factor from a decorative one, all covered by `yarn test:admintotp`:
 
 * the window is **one step either side** — ±30 s of clock skew, no more. A wide window is how TOTP quietly stops being a second factor;
-* **a code works once.** The step it came from is remembered, so a code read over your shoulder or left in a proxy log is refused for the rest of its window;
+* **a code works once.** The step it came from is remembered, across a restart too, so a code read over your shoulder or left in a proxy log is refused for the rest of its window;
 * the code is checked **after** the password, never before, so a wrong password reveals nothing about it.
 
 **TOTP needs the server clock to be roughly right** — check `timedatectl` says the clock is synchronised before turning it on. **Locked out?** `rm data/admin-totp.json` and the password alone works again, with no restart. If it came from `.env`, delete the line there and restart instead.
@@ -360,17 +371,21 @@ A secret that becomes unreadable refuses logins rather than quietly dropping to 
 
 `FEEDGEN_ADMIN_USER` sets the account name the form must match (default `admin`). It is one account, not a user list: a wrong name and a wrong password give the same answer, so it opens no way to enumerate users.
 
-`FEEDGEN_BOX_NAME` labels the box in the UI, and `FEEDGEN_ADMIN_MODE` (`readonly` by default, or `rw`) says whether this box is the one whose config may be edited — today that only sets the label, and write endpoints will require it when they exist.
+`FEEDGEN_BOX_NAME` labels the box in the UI, and `FEEDGEN_ADMIN_MODE` (`readonly` by default, or `rw`) says whether this box is the one whose config may be edited: every change made from the page is refused unless it is `rw`.
 
-**If you run a standby, leave `FEEDGEN_ADMIN_UI` unset on it.** It runs the same image from the same tree and answers on its own hostname, so a `.env` copied from the primary is all it takes to publish a second login page — and, once writes exist, to let someone edit a config that the next sync will overwrite. `yarn test:adminauth` covers the refusals: the guard, the rate limiter, session expiry, cross-origin posts, and that the snapshot carries no secret.
+**If you run a standby, leave `FEEDGEN_ADMIN_UI` unset on it.** It runs the same image from the same tree and answers on its own hostname, so a `.env` copied from the primary is all it takes to publish a second login page — and, in `rw` mode, to let someone edit a config that the next sync will overwrite. `yarn test:adminauth` covers the refusals: the guard, the rate limiter, session expiry, cross-origin posts, and that the snapshot carries no secret.
 
 `validateFilters(raw)` in `src/filter.ts` checks a candidate config and returns the compiled feeds, or throws with the offending path — `feeds["abc"].includePatterns[2]: …`. It does **not** install what it validated, so anything editing the config from outside (an admin UI, a pre-commit hook, a deploy check) can ask whether an edit is valid before writing it to disk, instead of writing it and reading the log. `yarn test:validate` covers the error messages and that property.
 
-`auto-purge.sh` runs that cleanup for you. It watches the two things that decide what belongs in a feed — the hash of `data/filters.json`, and a hash of the DID set the moderation list actually hydrates — and when one changes it runs *only the mode that change implies*: an edited filter triggers `--rejected`, a new blocklist entry triggers `--blocked`. That split matters, because `--rejected` re-hydrates every stored post from the AppView and has no business running just because you blocked somebody. The hash checks are cheap and run on the host; a container only starts when something really changed.
+`auto-purge.sh` runs that cleanup for you. It watches the two things that decide what belongs in a feed — the hash of `data/filters.json`, and, for each feed, a hash of the DID set its moderation list actually hydrates — and when one changes it runs *only the mode that change implies*: an edited filter triggers `--rejected`, a new blocklist entry triggers `--blocked`. That split matters, because `--rejected` re-hydrates every stored post from the AppView and has no business running just because you blocked somebody. The hash checks are cheap and run on the host; a container only starts when something really changed. A sweep that failed is kept and tried again on the next run, and only one run goes at a time. A list that cannot be read is treated as unchanged and holds nothing else up.
 
-**The safety limit is the point of the design.** A valid-but-wrong regex — a `.` you meant to escape, a lost anchor — passes hot-reload validation and would quietly empty the feed. So every trigger runs a dry run first, and applies only if the count is under both an absolute cap (`AUTO_PURGE_MAX_ABS`, default 25) and a proportional one (`AUTO_PURGE_MAX_PCT`, default 5% of stored rows), whichever is smaller — and never below a floor of `AUTO_PURGE_MIN_ABS` (default 5). **The floor is not a detail on a small feed: it is the difference between the cleanup working and not.** "Is this share of the feed suspicious?" stops meaning anything below about twenty rows — at 7 stored posts, 5% floors to zero and the cap becomes a single row, so an ordinary two-row correction is refused forever while nothing at all is wrong with it. A runaway regex that would take the whole feed is still over the floor and still withheld. Over the limit, nothing is deleted: the run is recorded in `auto-purge.withheld` and a notification goes out for a human to look. Set `NTFY_TOPIC` to get those pushes ([ntfy.sh](https://ntfy.sh)); leave it unset and it only logs. Keep messages short — an ntfy topic is readable by anyone who knows its name. Run it on each box independently; there is no cross-machine ordering to get wrong.
+**The safety limit is the point of the design.** A valid-but-wrong regex — a `.` you meant to escape, a lost anchor — passes hot-reload validation and would quietly empty the feed. So every trigger runs a dry run first, and applies only if the count is under both an absolute cap (`AUTO_PURGE_MAX_ABS`, default 25) and a proportional one (`AUTO_PURGE_MAX_PCT`, default 5% of stored rows), whichever is smaller — and never below a floor of `AUTO_PURGE_MIN_ABS` (default 5). **The floor is not a detail on a small feed: it is the difference between the cleanup working and not.** "Is this share of the feed suspicious?" stops meaning anything below about twenty rows — at 7 stored posts, 5% floors to zero and the cap becomes a single row, so an ordinary two-row correction is refused forever while nothing at all is wrong with it. A runaway regex that would take the whole feed is still over the floor and still withheld. The same limit goes to the delete itself (`purgePosts --max`), which works the list out again and refuses if it has grown since. Over the limit, nothing is deleted: the run is recorded in `auto-purge.withheld` and a notification goes out for a human to look. Set `NTFY_TOPIC` to get those pushes; leave it unset and it only logs. They go to [ntfy.sh](https://ntfy.sh) unless `NTFY_URL` names another server, here and in the other host scripts. Each reason is repeated at most every six hours, and one does not silence another. Keep messages short — an ntfy topic is readable by anyone who knows its name. Run it on each box independently; there is no cross-machine ordering to get wrong.
 
-`probeCorpus` answers the question every filter edit starts with: *how many stored posts would this take, and which ones?* Give it one `--pattern` or a `--spec` file listing several, and it reports each candidate's hit count, the substring it matched and the caption it matched in, plus whether a sweep that size would be withheld by the caps above. Three things in it are there because they were learned the hard way. It searches the same haystack the service does, **alt text included** — the offender is often a post with no text at all. `--against <substring>` names a live exclude block by its comment and reports anything that rule catches which your candidates do not, because a widened pattern that quietly drops an arm is a regression nothing else would tell you about. And a spec can carry `mustSurvive` / `mustDie` lists, which is how you find out that the tag you were sure meant "artwork" is one photographers use: the tool exits non-zero when an expectation is not met, so it is usable in a script. What it cannot do is the standing limit of measuring against stored posts — it can size a narrowing or an exclude exactly, and it can say nothing at all about what a *widened include* would newly let in, because those posts were never stored.
+`watch-feed.sh` asks the public address whether the service answers, and reports after two misses in a row, then at most every six hours, and once when it is back. It needs a machine other than the one it watches.
+
+`sync-standby.sh` sends two things to a second box: `filters.json`, and the posts deleted by hand in the last week (the delete button, `purgePosts --uri` and `--author`). Sweeps are not sent — the standby runs its own. The other end is `accept-standby.sh`, meant as the forced command of the key used, so that key can do these two things and nothing else: `command="/path/to/accept-standby.sh",restrict ssh-ed25519 …`. It takes a config only if it is one, and at most 500 posts at a time.
+
+`probeCorpus` answers the question every filter edit starts with: *how many stored posts would this take, and which ones?* Give it one `--pattern` or a `--spec` file listing several, and it reports each candidate's hit count, the substring it matched and the caption it matched in, plus whether a sweep that size would be withheld by the caps above. Three things in it are there because they were learned the hard way. It searches the same haystack the service does, **alt text included** — the offender is often a post with no text at all. `--against <substring>` names a live exclude block by its comment and reports anything that rule catches which your candidates do not, because a widened pattern that quietly drops an arm is a regression nothing else would tell you about. And a spec can carry `mustSurvive` / `mustDie` lists, which is how you find out that the tag you were sure meant "artwork" is one photographers use: the tool exits non-zero when an expectation is not met, so it is usable in a script. What it cannot do is the standing limit of measuring against stored posts — it can size a narrowing or an exclude exactly, and it can say nothing at all about what a *widened include* would newly let in, because those posts were never stored. Flags default to `iu`, the same as in `filters.json`: a rule anchored to a line needs `--flags imu` here and `m` in the block it goes into.
 
 `captureFirehose.js` is the other half of that measurement, and the half a stored corpus cannot give you. Replaying your own feed can size an *exclude* exactly — but the posts a widened *include* would newly admit were never stored, so there is nothing to replay. Set `CAP_MATCH` to a research prefilter **deliberately much broader than any candidate you are considering**, point `CAP_OUT` at a mounted directory, run it detached, and come back to a JSONL file of whole records you can replay through `filter.ts` offline. Expect it to be slow going: about 3300 posts a minute arrive on `app.bsky.feed.post`, a narrow subject is well under 1% of that, and the thing you are actually hunting — genuine posts your include is missing — turns up in single figures over a night. Stage the output somewhere that survives a reboot; `/tmp` does not, and an overnight capture cannot be re-taken.
 
@@ -380,13 +395,26 @@ A secret that becomes unreadable refuses logins rather than quietly dropping to 
 
 `probeWatchdog` answers a question the logs cannot: *if the connection died right now, would anything notice?* A dropped link does not always produce a socket event — when the peer sends neither FIN nor RST the connection sits half-open, `'close'` never fires, and a subscription that reconnects only on `'close'` will sit there healthy and idle forever. That is not hypothetical; it cost this project 10.5 hours of ingest, with the process up the whole time and its hourly housekeeping still logging on the dot. The probe brings its own WebSocket server and runs two phases against one subscription: first the server talks, and nothing may be cut, because a watchdog that churns a working connection is worse than no watchdog; then the server goes silent **without closing anything**, and the reconnect must happen anyway. It takes a little over two minutes and exits non-zero if either half fails. Run it after touching anything in `src/subscription.ts` — the reconnect path is the one piece of this service that no amount of normal traffic will ever exercise.
 
-`setFeedDescription` is the same idea for the description: it reads the new text from `data/feed-description-<rkey>.txt`, checks it against the lexicon's 300-grapheme / 3000-byte limits *before* asking for a password, backs the record up, shows you a before/after and makes you type the rkey to confirm, then writes with `swapRecord` so a concurrent edit fails the write instead of being silently clobbered. It retries 5xx — the PDS does occasionally return a bare 500 on a payload it has no reason to reject. Note that it changes the description and nothing else: a record update makes the AppView reingest and serve the new text within minutes, but it will **not** move the feed in feed search — ranking there is a separate structure. That was tested; don't reach for this expecting it.
+`setFeedDescription` is the same idea for the description: it reads the new text from `data/feed-description-<rkey>.txt`, checks it against the lexicon's 300-grapheme / 3000-byte limits *before* asking for a password, shows you a before/after and makes you type the rkey to confirm, copies the record to `data/record-backup-<stamp>/`, then writes with `swapRecord` so a concurrent edit fails the write instead of being silently clobbered. It retries 5xx — the PDS does occasionally return a bare 500 on a payload it has no reason to reject. Note that it changes the description and nothing else: a record update makes the AppView reingest and serve the new text within minutes, but it will **not** move the feed in feed search — ranking there is a separate structure. That was tested; don't reach for this expecting it.
 
-`setFeedAvatar` touches only the record's `avatar` field — name, description, `createdAt` and the AT-URI are carried over, so likes and subscribers are untouched. It validates every image before asking for your password, does the whole set behind one login (email 2FA makes per-feed logins tedious), copies the outgoing record *and* its avatar blob to `data/avatar-backup-<stamp>/`, and then refreshes `data/feed-record-backup-<rkey>.json` and `data/feed-avatar-<rkey>.bin` so `restoreFeed` keeps matching what is actually live. PNG or JPEG, under 1 MB — the lexicon accepts nothing else.
+`setFeedAvatar` touches only the record's `avatar` field — name, description, `createdAt` and the AT-URI are carried over, so likes and subscribers are untouched. It validates every image before asking for your password, does the whole set behind one login (email 2FA makes per-feed logins tedious), copies the outgoing record *and* its avatar blob to `data/record-backup-<stamp>/` — if that copy cannot be made, nothing is written — and then refreshes `data/feed-record-backup-<rkey>.json` and `data/feed-avatar-<rkey>.bin` so `restoreFeed` keeps matching what is actually live. PNG or JPEG, under 1 MB — the lexicon accepts nothing else.
 
 > **If you write your own tooling against records with blobs, read this.** The XRPC client does not hand a record's blob back in wire shape: `record.avatar` comes back as a `BlobRef` whose `.ref` is a `CID` instance, so `record.avatar.ref.$link` is `undefined` — and an optional chain off it evaluates to nothing *without throwing*. Read the CID with `JSON.parse(JSON.stringify(blob)).ref.$link` (or `blob.ref.toString()`). Here that silence cost a real image: the blob-backup step logged no error while writing no file, and the PDS garbage-collected the displaced avatar within minutes of it losing its last reference.
 >
 > A second trap in the same code path: `agent.com.atproto.sync.getBlob` fails against `bsky.social`, which answers with a **302 to the account's real PDS host** that the XRPC client does not follow. Fetch the blob over plain HTTP with redirects enabled instead. Set `PDS_URL` if you are not on `bsky.social`.
+
+## Upgrading to the non-root image
+
+The container used to run as root and left root-owned files in `data/`. It now runs as uid 1000, and stops at startup with the command to run if it cannot write there. Do it while the service is stopped:
+
+```bash
+docker compose build --pull feedgen
+docker compose stop feedgen
+sudo chown -R 1000:1000 data
+docker compose up -d feedgen
+```
+
+`docker-compose.yml` now publishes port 3000 to the machine itself only. If something of yours used it over the LAN, reach it through the tunnel instead.
 
 ## Upgrading from a single-feed install
 
@@ -396,9 +424,12 @@ Releases before multi-feed support ran one feed named by `FEEDGEN_SHORTNAME`. To
 2. Rewrite `data/filters.json` into the `{"feeds": {...}}` shape, using that same value as the key. A legacy flat config still loads (with a warning), so this can happen after the upgrade rather than during it.
 3. Rehearse the database migration on a copy before running it for real:
    ```bash
-   cp data/db.sqlite /tmp/rehearsal.sqlite
-   docker compose run --rm -e FEEDGEN_SQLITE_LOCATION=/data/../tmp/rehearsal.sqlite \
+   docker compose stop feedgen
+   cp data/db.sqlite data/rehearsal.sqlite
+   docker compose run --rm -e FEEDGEN_SQLITE_LOCATION=/data/rehearsal.sqlite \
      feedgen yarn checkMigration
+   rm data/rehearsal.sqlite*
+   docker compose start feedgen
    ```
    It prints the resulting schema, the row count per feed, and fails loudly if the row count changed.
 4. `yarn migrateFeed` and `yarn restoreFeed` were replaced by `yarn repointFeed <rkey>` and `yarn restoreFeed <rkey>`, which take the feed as an argument instead of reading `FEEDGEN_SHORTNAME`. The new `restoreFeed` re-uploads the avatar from `data/feed-avatar-<rkey>.bin` rather than reusing the old blob reference — the old reference is dead once a record has been deleted.

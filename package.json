@@ -34,6 +34,13 @@
     "test:gc": "ts-node scripts/testGc.ts",
     "test:adminqr": "ts-node scripts/testAdminQr.ts",
     "test:icons": "ts-node scripts/testIcons.ts",
+    "test:service": "ts-node scripts/testService.ts",
+    "test:purge": "ts-node scripts/testPurge.ts",
+    "test:whynot": "ts-node scripts/testWhyNot.ts",
+    "test:config": "ts-node scripts/testConfigFiles.ts",
+    "test:shell": "ts-node scripts/testShell.ts",
+    "test:http": "ts-node scripts/testHttp.ts",
+    "test:adminpds": "ts-node scripts/testAdminPds.ts",
     "test:admintotp": "ts-node scripts/testAdminTotp.ts",
     "test:adminauth": "FEEDGEN_FILTERS_PATH=/tmp/adminauth-test-filters.json ts-node scripts/testAdminAuth.ts",
     "test:adminwrite": "FEEDGEN_FILTERS_PATH=/tmp/adminwrite-test-filters.json ts-node scripts/testAdminWrite.ts",
@@ -47,30 +54,28 @@
   },
   "dependencies": {
     "@atproto/api": "^0.13.28",
-    "@atproto/identity": "^0.2.1",
     "@atproto/lexicon": "^0.2.2",
-    "@atproto/repo": "^0.3.2",
     "@atproto/syntax": "^0.1.2",
     "@atproto/xrpc-server": "^0.7.9",
     "better-sqlite3": "^11.3.0",
     "dotenv": "^16.0.3",
-    "express": "^4.18.2",
+    "express": "^4.22.3",
     "kysely": "^0.27.4",
     "multiformats": "^9.9.0",
     "qrcode-generator": "^2.0.4",
-    "ws": "^8.21.1"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
     "@types/express": "^4.17.17",
-    "@types/node": "^20.1.2",
+    "@types/node": "^22.0.0",
     "@types/ws": "^8.18.1",
     "inquirer": "^12.0.1",
     "ts-node": "^10.9.1",
     "typescript": "^5.0.4"
   },
   "engines": {
-    "node": ">= 18",
+    "node": ">= 22",
     "yarn": "1"
   },
   "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"

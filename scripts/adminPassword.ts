@@ -75,7 +75,7 @@ const run = async () => {
   stdout.write(`FEEDGEN_ADMIN_UI="on"\n`)
   stdout.write(`FEEDGEN_ADMIN_PASSWORD_HASH="${hash}"\n\n`)
   stdout.write('Leave both UNSET on a standby box, or it publishes its own login page.\n')
-  stdout.write('The login form asks for the password only — there is no username.\n')
+  stdout.write('The username on the login form is FEEDGEN_ADMIN_USER, or "admin" if unset.\n')
 }
 
 run().catch((err) => {

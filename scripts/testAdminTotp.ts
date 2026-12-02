@@ -252,10 +252,21 @@ const run = async () => {
       (await call('/totp/disable', { password: PASSWORD, code: '000000' })).status === 401)
     check('...it is still on', (await call('/totp/status')).body.enabled === true)
 
-    // A fresh step, because the code used to enable it is now spent for login —
-    // and because reusing it here would test nothing about disabling.
+    // A code that has signed someone in is spent, for this too.
+    const spent = codeFor(begun.body.secret)
+    const signIn = await fetch(`${url}/api/login`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ user: USER, password: PASSWORD, totp: spent }),
+    })
+    check('(the code signs in)', signIn.status === 200)
+    const reused = await call('/totp/disable', { password: PASSWORD, code: spent })
+    check('a code already used to sign in cannot turn it off',
+      reused.status === 401 && String(reused.body.error).includes('already been used'),
+      `${reused.status} ${reused.body.error}`)
+
+    // The next step's code: verifyTotp accepts one step either side.
     const offRes = await call('/totp/disable', {
-      password: PASSWORD, code: codeFor(begun.body.secret),
+      password: PASSWORD, code: codeFor(begun.body.secret, Date.now() + 30_000),
     })
     check('with both it turns off', offRes.status === 200)
     check('...the file is gone', !fs.existsSync(path.join(dir, 'admin-totp.json')))
@@ -271,6 +282,22 @@ const run = async () => {
     check('the correct password is refused', brokenLogin.status === 401)
     check('...naming the file to delete',
       String(((await brokenLogin.json()) as any).error).includes('admin-totp.json'))
+
+
+    console.log('\n── guessing at the switch-off is limited like guessing at sign-in')
+    {
+      const secret = generateSecret()
+      fs.writeFileSync(path.join(dir, 'admin-totp.json'), JSON.stringify({ secret }))
+      const seen: number[] = []
+      for (let i = 0; i < 60; i++) {
+        const r = await call('/totp/disable', { password: PASSWORD, code: '000000' })
+        seen.push(r.status)
+        if (r.status === 429) break
+      }
+      check('repeated wrong codes are cut off', seen.includes(429), `${seen.length} tries`)
+      check('...and even the right one is refused then',
+        (await call('/totp/disable', { password: PASSWORD, code: codeFor(secret) })).status === 429)
+    }
 
     server.close()
     fs.rmSync(dir, { recursive: true, force: true })

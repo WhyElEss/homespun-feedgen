@@ -10,6 +10,7 @@ import {
   buildHaystacks,
   MatchablePost,
 } from './filter'
+import { request, fetchListMembers, PUBLIC_API as API } from './http'
 import { LABELER_DID, storedLabelsFor } from './labels'
 
 // "Why isn't this post in the feed?" — the question that comes up most, asked
@@ -28,7 +29,6 @@ import { LABELER_DID, storedLabelsFor } from './labels'
 //     retention pruned it — and that disagreement is the actual answer more
 //     often than the filter is.
 
-const API = 'https://public.api.bsky.app'
 const LIST_TTL_MS = 10 * 60 * 1000
 
 const listCache = new Map<string, { at: number; dids: Set<string> }>()
@@ -37,20 +37,7 @@ const fetchListDids = async (uri: string): Promise<Set<string>> => {
   const hit = listCache.get(uri)
   if (hit && Date.now() - hit.at < LIST_TTL_MS) return hit.dids
 
-  const dids = new Set<string>()
-  let cursor: string | undefined
-  do {
-    const params = new URLSearchParams({ list: uri, limit: '100' })
-    if (cursor) params.set('cursor', cursor)
-    const res = await fetch(`${API}/xrpc/app.bsky.graph.getList?${params}`)
-    if (!res.ok) throw new Error(`getList: HTTP ${res.status}`)
-    const data = (await res.json()) as any
-    for (const item of data.items ?? []) {
-      if (item?.subject?.did) dids.add(item.subject.did)
-    }
-    cursor = data.cursor
-  } while (cursor)
-
+  const dids = await fetchListMembers(uri)
   listCache.set(uri, { at: Date.now(), dids })
   return dids
 }
@@ -96,7 +83,7 @@ export const explainPost = async (
   const uri = await toAtUri(input)
   const did = uri.slice('at://'.length).split('/')[0]
 
-  const res = await fetch(
+  const res = await request(
     `${API}/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(uri)}`,
   )
   if (!res.ok) throw new Error(`getPosts: HTTP ${res.status}`)
@@ -119,10 +106,11 @@ export const explainPost = async (
   for (const listUri of new Set(listUris.values())) {
     try {
       lists.set(listUri, await fetchListDids(listUri))
-    } catch {
-      // A list that will not load must not take the whole answer with it; the
-      // feed simply reports no mute rather than a wrong one.
-      lists.set(listUri, new Set())
+    } catch (err) {
+      // A list that will not load must not take the whole answer with it, but
+      // it is not an empty list either: left out of the map, it reads as
+      // unknown below.
+      console.warn(`whyNot: ${listUri} could not be loaded: ${err}`)
     }
   }
 
@@ -158,6 +146,7 @@ export const explainPost = async (
     const verdict = matchesFeedVerbose(cfg, record, did, hay)
     const mutedByList =
       !!cfg.excludeListUri && !!lists.get(cfg.excludeListUri)?.has(did)
+    const listUnknown = !!cfg.excludeListUri && !lists.has(cfg.excludeListUri)
     const wouldIndex = verdict.matched && !mutedByList
     const stored = storedIn.has(key)
 
@@ -185,7 +174,10 @@ export const explainPost = async (
       reason: verdict.matched
         ? mutedByList
           ? "the author is on this feed's moderation list"
-          : null
+          : listUnknown
+            ? "the filter matches, but this feed's moderation list could not be loaded, " +
+              'so whether its author is on it is unknown'
+            : null
         : verdict.reason ?? 'no reason given',
       includeMatch,
       includeTarget,
@@ -195,7 +187,7 @@ export const explainPost = async (
       excludePattern: verdict.excludePattern ?? null,
       mutedByList,
       hiddenByLabels: cfg.moderationLabels.filter((v) => moderationLabels.includes(v)),
-      disagrees: stored !== wouldIndex,
+      disagrees: !(listUnknown && verdict.matched) && stored !== wouldIndex,
     })
   }
 

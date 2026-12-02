@@ -238,8 +238,12 @@ const run = async () => {
   // all, so the guard around it was the only thing keeping the page from
   // throwing on load — which is not a thing to leave to a guard.
   const docHandlers: Record<string, Function> = {}
+  const docBound: string[] = []
   const doc = {
-    addEventListener: (ev: string, fn: Function) => { docHandlers[ev] = fn },
+    addEventListener: (ev: string, fn: Function) => {
+      docHandlers[ev] = fn
+      docBound.push(ev)
+    },
     getElementById: () => app,
     createElement: (tag: string) => {
       const el = new El(tag)
@@ -262,6 +266,7 @@ const run = async () => {
   const published: any[] = []
   let totpBegins = 0
   let statusFetches = 0
+  let wizardDigest: string | null = 'afterwizard1'
   // Flipped on to simulate the session idling out — an hour of sitting on the
   // page with an unsaved edit is an ordinary afternoon, not an edge case.
   let unauthorized = false
@@ -275,7 +280,18 @@ const run = async () => {
     radio: { counts: { sexual: 4 }, stored: 500, unchecked: 0 },
     plain: { counts: {}, stored: 7, unchecked: 0 },
   }
-  const fetchStub = (url: string, init?: any) => {
+  // Replies that are kept back until the test lets them go, for the question
+  // "what if the operator has moved on by the time the answer arrives".
+  let hold: ((url: string, method: string) => boolean) | null = null
+  const heldReplies: (() => void)[] = []
+  const fetchStub = (url: string, init?: any): Promise<any> => {
+    const method = init?.method ?? (init?.body ? 'POST' : 'GET')
+    if (hold && hold(url, method)) {
+      return new Promise((resolve) => heldReplies.push(() => resolve(answer(url, init))))
+    }
+    return answer(url, init)
+  }
+  const answer = (url: string, init?: any): Promise<any> => {
     const method = init?.method ?? (init?.body ? 'POST' : 'GET')
     requested.push(method + ' ' + url)
     const isAuthRoute = /\/admin\/api\/(login|login-meta|logout)$/.test(url)
@@ -485,6 +501,11 @@ const run = async () => {
       puts.push(JSON.parse(init.body))
       body = { ok: true, digest: 'newdigest123', note: 'saved' }
     }
+    else if (url === '/admin/feeds' && method === 'POST') {
+      const sent = JSON.parse(init.body)
+      body = { ok: true, rkey: sent.rkey, note: 'restart', restartRequired: true,
+               digest: wizardDigest }
+    }
     if (body === null) {
       // What express really does with an unmatched route: HTML, not JSON. The
       // browser then fails in JSON.parse, which is how this surfaced.
@@ -500,8 +521,18 @@ const run = async () => {
   // demand: the whole point of these last checks is what a poll does to an
   // editor someone is using.
   const timers: Function[] = []
-  // The page checks window.matchMedia before autofocusing; the stub has no
-  // window at all, which is exactly the "not available" branch it must survive.
+  // The page checks window.matchMedia before autofocusing; the stub window has
+  // none, which is exactly the "not available" branch it must survive.
+  const winHandlers: Record<string, Function> = {}
+  const winBound: string[] = []
+  const win = {
+    addEventListener: (ev: string, fn: Function) => {
+      winHandlers[ev] = fn
+      winBound.push(ev)
+    },
+  }
+  const confirms: string[] = []
+  let confirmAnswer = true
   // Reads back whatever the test put on the fake File. Synchronous on purpose:
   // the page's own callback is what is under test, not the browser's plumbing.
   class FileReaderStub {
@@ -514,12 +545,13 @@ const run = async () => {
   }
   const fn = new Function(
     'document', 'location', 'fetch', 'setTimeout', 'clearTimeout', 'confirm',
-    'setInterval', 'FileReader',
+    'setInterval', 'FileReader', 'window',
     script,
   )
   fn(doc, { pathname: '/admin' }, fetchStub,
-     (cb: Function) => timers.push(cb), () => {}, () => true,
-     () => {}, FileReaderStub)
+     (cb: Function) => timers.push(cb), () => {},
+     (q: string) => { confirms.push(q); return confirmAnswer },
+     () => {}, FileReaderStub, win)
   const settle = async () => {
     for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r))
   }
@@ -1933,9 +1965,170 @@ const run = async () => {
   check('...and the description typed alongside it',
     published[0]?.payload?.description === 'edited, not published')
 
-  // The session idles out after an hour. Everything below is about what that
+  // A session ends. Everything below is about what that
   // must not cost: replacing the page with the login form throws away an edit
   // that exists nowhere else.
+  console.log('\n── an answer that arrives after the feed was switched')
+  {
+    const open = async (k: string) => {
+      picker.value = k
+      picker.handlers['change']()
+      await settle()
+    }
+    const letGo = async () => {
+      hold = null
+      heldReplies.splice(0).forEach((f) => f())
+      await settle()
+    }
+    // What the editor is holding, without saving it.
+    const draftNow = async () => {
+      walk(app).find((e) => e.textContent === 'Measure')!.handlers['click']()
+      await settle()
+      return measures[measures.length - 1].filters.feeds
+    }
+    const button = (name: string) => walk(app).find((e) => e.tagName === 'BUTTON' && e.textContent === name)!
+
+    await open('coffee')
+    hold = (url) => url === '/admin/resolve/list'
+    const list = find(app, 'input').find((i) => (i.attrs.placeholder || '').indexOf('/lists/') >= 0)!
+    list.value = 'https://bsky.app/profile/ann.example/lists/late'
+    list.handlers['blur']()
+    await settle()
+    await open('plain')
+    await letGo()
+    check('a list does not land in the other feed',
+      (await draftNow()).plain.excludeListUri === undefined, String((await draftNow()).plain.excludeListUri))
+
+    await open('coffee')
+    hold = (url) => url === '/admin/resolve/post'
+    const pinned = find(app, 'input').find((i) => (i.attrs.placeholder || '').indexOf('/post/') >= 0)!
+    pinned.value = 'https://bsky.app/profile/ann.example/post/late'
+    pinned.handlers['change']()
+    await settle()
+    await open('plain')
+    await letGo()
+    check('nor does a pin', (await draftNow()).plain.pinnedPost === undefined)
+
+    await open('coffee')
+    hold = (url) => url === '/admin/lab/measure'
+    button('Measure').handlers['click']()
+    await settle()
+    await open('radio')
+    await letGo()
+    check('a measurement is not shown under another feed',
+      !textOf(panelOf('filters')).includes('posts would be removed'))
+    check('...and the buttons work again', button('Measure').disabled === false)
+
+    await open('coffee')
+    hold = (url) => url === '/admin/filters/validate'
+    button('Validate').handlers['click']()
+    await settle()
+    await open('radio')
+    await letGo()
+    check('nor is a validation', !textOf(panelOf('filters')).includes('keep patterns'))
+
+    await open('coffee')
+    const field = find(app, 'input').find((i) => (i.attrs.placeholder || '').indexOf('other term') >= 0)!
+    const count = walk(panelOf('lab')).find((e) => e.textContent === 'Count matches')!
+    field.value = 'coffee'
+    count.handlers['click']()
+    await settle()
+    check('(a count is on screen)', textOf(panelOf('lab')).includes('posts touched'))
+    await open('radio')
+    check('a count leaves with the feed it was about', !textOf(panelOf('lab')).includes('posts touched'))
+    hold = (url) => url === '/admin/lab/probe'
+    count.handlers['click']()
+    await settle()
+    await open('coffee')
+    await letGo()
+    check('...and one still on its way does not arrive under another',
+      !textOf(panelOf('lab')).includes('posts touched'))
+    check('...and can be asked for again', count.disabled === false)
+
+    console.log('\n── saving, and then moving on before it is done')
+    const area = find(app, 'textarea').find((t) => t.value.includes('coffee'))!
+    area.value = '\\bcoffee\\b|\\bcortado\\b'
+    area.handlers['input']()
+    hold = (url, method) => url === '/admin/filters' && method === 'PUT'
+    button('Save').handlers['click']()
+    await settle()
+    // Typed while the save was on its way: not part of it.
+    area.value = '\\bcoffee\\b|\\bcortado\\b|\\bristretto\\b'
+    area.handlers['input']()
+    await letGo()
+    const keyPuts = puts.length
+    docHandlers['keydown']({ key: 's', metaKey: true, preventDefault: () => {} })
+    await settle()
+    check('what was typed meanwhile is still unsaved, and the next save sends it', puts.length === keyPuts + 1 &&
+      JSON.stringify(puts[puts.length - 1].filters.feeds.coffee).includes('ristretto'))
+
+    const area2 = find(app, 'textarea').find((t) => t.value.includes('ristretto'))!
+    area2.value = '\\bcoffee\\b|\\bmacchiato\\b'
+    area2.handlers['input']()
+    hold = (url, method) => url === '/admin/filters' && method === 'PUT'
+    button('Save').handlers['click']()
+    await settle()
+    await open('plain')
+    await letGo()
+    const after = await draftNow()
+    check('a save that finishes under another feed is filed under its own',
+      JSON.stringify(after.coffee).includes('macchiato') && !JSON.stringify(after.plain).includes('macchiato'),
+      JSON.stringify(after.plain))
+    check('...and does not change what the open feed holds',
+      JSON.stringify(after.plain) === JSON.stringify(FILTERS.filters.feeds.plain))
+
+    console.log('\n── the wizard and the editor next to it')
+    await open('coffee')
+    if (!textOf(app).includes('Record key (rkey)')) button('+ New feed').handlers['click']()
+    const fill = async (rkey: string) => {
+      const inputs = find(app, 'input')
+      const labelled = (label: string) => {
+        const card = walk(app).find((e) => e.children.some((c) => c.className === 'flabel' && c.textContent === label) &&
+          e.children.some((c) => c.className === 'flabel' && c.textContent === 'Record key (rkey)'))!
+        return card.children[card.children.findIndex((c) => c.textContent === label) + 1]
+      }
+      labelled('Record key (rkey)').value = rkey
+      labelled('Display name').value = 'New'
+      labelled('Include pattern').value = 'newthing'
+      inputs.filter((i) => i.attrs.type === 'password').forEach((i) => { i.value = 'app-pass' })
+      walk(app).find((e) => e.tagName === 'BUTTON' && e.textContent === 'Publish and add')!.handlers['click']()
+      await settle()
+    }
+    await fill('newfeed')
+    const withNew = await draftNow()
+    check('the next save carries the feed that was just added', !!withNew.newfeed, Object.keys(withNew).join())
+    // The file had been edited by someone else meanwhile. This page has not
+    // seen that edit, so it must not hold the digest that says it has.
+    wizardDigest = null
+    await fill('another')
+    button('Save').handlers['click']()
+    await settle()
+    check('a config that changed meanwhile keeps the old digest, so the save is refused',
+      puts[puts.length - 1].expectedDigest === 'afterwizard1', String(puts[puts.length - 1].expectedDigest))
+  }
+
+  console.log('\n── signing out')
+  {
+    picker.value = 'coffee'
+    picker.handlers['change']()
+    await settle()
+    const area = find(app, 'textarea').find((t) => t.value.includes('coffee'))!
+    const was = area.value
+    area.value = was + '|\\blungo\\b'
+    area.handlers['input']()
+    confirms.length = 0
+    confirmAnswer = false
+    walk(app).find((e) => e.textContent === 'Sign out')!.handlers['click']()
+    await settle()
+    check('with unsaved changes it asks first', confirms.length === 1, confirms.join())
+    check('...and "no" leaves everything in place',
+      find(app, 'textarea').some((t) => t.value.includes('lungo')))
+    confirmAnswer = true
+    area.value = was
+    area.handlers['input']()
+    confirms.length = 0
+  }
+
   console.log('\n── every .msg is announced, not just shown')
   const msgs = walk(app).filter((e) => /(^| )msg( |$)/.test(e.className))
   check('there are message areas to check', msgs.length > 0, `${msgs.length}`)
@@ -1960,6 +2153,14 @@ const run = async () => {
   check('...and it asked whether a second factor is needed',
     requested.some((r) => r.indexOf('/admin/api/login-meta') > 0))
 
+  check('...without asking, as nothing was unsaved', confirms.length === 0, confirms.join())
+  const putsOut = puts.length
+  docHandlers['keydown']({ key: 's', metaKey: true, preventDefault: () => {} })
+  await settle()
+  check('Cmd+S does nothing once signed out', puts.length === putsOut)
+  check('...and closing the tab is not held up',
+    !winHandlers['beforeunload'] || winHandlers['beforeunload']({ preventDefault: () => {} }) === undefined)
+
   // Signing back in through the real form, which is also how the editor below
   // gets rebuilt.
   const loginForm = find(app, 'form')[0]
@@ -1968,6 +2169,11 @@ const run = async () => {
   loginForm.handlers['submit']({ preventDefault: () => {} })
   await settle()
   check('...and signing in brings the page back', textOf(app).includes('Coffee'))
+
+  check('signing in again does not bind the keys a second time',
+    docBound.filter((e) => e === 'keydown').length === 1 &&
+      winBound.filter((e) => e === 'beforeunload').length === 1,
+    docBound.join() + ' / ' + winBound.join())
 
   // An hour on the page with an unsaved edit is an ordinary afternoon. What
   // used to happen next: the 401 replaced the whole page with the login form,

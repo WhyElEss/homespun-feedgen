@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { AtpAgent } from '@atproto/api'
+import { request } from './http'
 
 // Editing the feed RECORD — the thing readers actually see — from the admin UI.
 //
@@ -32,6 +34,17 @@ const DATA_DIR = () => process.env.FEEDGEN_DATA_DIR ?? '/data'
 // Read AFTER dotenv.config(), never at module load, or a PDS_URL set in .env is
 // invisible here. Same trap as the filters path in admin.ts.
 const pdsUrl = () => process.env.PDS_URL || 'https://bsky.social'
+
+// A minute, not the usual twenty seconds: an avatar goes up through this. A
+// variable so the tests do not wait.
+export const PDS_TIMEOUT = { ms: 60_000 }
+
+// The client's own fetch has no deadline either.
+export const newAgent = (service: string = pdsUrl()): AtpAgent =>
+  new AtpAgent({
+    service,
+    fetch: (url, init) => request(url, init, PDS_TIMEOUT.ms),
+  })
 
 const graphemes = (s: string): number =>
   [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(s)].length
@@ -69,7 +82,7 @@ export const blobLink = (blob: any): string | undefined =>
   blob ? JSON.parse(JSON.stringify(blob))?.ref?.$link : undefined
 
 export const login = async (handle: string, password: string): Promise<AtpAgent> => {
-  const agent = new AtpAgent({ service: pdsUrl() })
+  const agent = newAgent()
   try {
     await agent.login({ identifier: String(handle).trim(), password })
   } catch (err: any) {
@@ -97,7 +110,7 @@ export const getFeedRecord = async (
 ): Promise<FeedRecord> => {
   // Readable without logging in, so the UI can show what is live before anyone
   // types a password.
-  const client = agent ?? new AtpAgent({ service: pdsUrl() })
+  const client = agent ?? newAgent()
   const res = await client.com.atproto.repo.getRecord({
     repo: publisherDid,
     collection: 'app.bsky.feed.generator',
@@ -106,26 +119,53 @@ export const getFeedRecord = async (
   return { uri: res.data.uri, cid: res.data.cid ?? '', value: res.data.value }
 }
 
+// The record, or null when the PDS says there is none — and ONLY then. Any
+// other failure is thrown: "I could not look" is not "there is nothing there",
+// and a caller about to write has to be able to tell the two apart.
+export const findFeedRecord = async (
+  publisherDid: string,
+  rkey: string,
+  agent?: AtpAgent,
+): Promise<FeedRecord | null> => {
+  try {
+    return await getFeedRecord(publisherDid, rkey, agent)
+  } catch (err: any) {
+    if (err?.error === 'RecordNotFound') return null
+    throw err
+  }
+}
+
 // bsky.social answers com.atproto.sync.getBlob with a 302 to the account's real
 // PDS host, and the XRPC client does not follow redirects — hence plain fetch.
 export const fetchBlob = async (did: string, cid: string): Promise<Buffer> => {
   const url = `${pdsUrl()}/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(
     did,
   )}&cid=${encodeURIComponent(cid)}`
-  const res = await fetch(url, { redirect: 'follow' })
-  if (!res.ok) throw new Error(`getBlob: HTTP ${res.status}`)
+  const res = await request(url, { redirect: 'follow' })
+  if (!res.ok) {
+    const name = await res.json().then((b: any) => b?.error, () => undefined)
+    throw Object.assign(new Error(`getBlob: HTTP ${res.status}${name ? ` (${name})` : ''}`), { error: name })
+  }
   return Buffer.from(await res.arrayBuffer())
 }
 
-const putWithRetry = async (
+// Waits 1x, 2x, 3x this between attempts. A variable so the tests do not wait.
+export const PUT_RETRY = { baseMs: 2000 }
+
+const wire = (value: unknown) => JSON.parse(JSON.stringify(value))
+
+// swapRecord is the cid the write must find in place; null means "nothing is
+// there". Never omitted — a putRecord without it replaces whatever it finds.
+export const putFeedRecord = async (
   agent: AtpAgent,
   publisherDid: string,
   rkey: string,
   record: any,
-  swapRecord?: string,
+  swapRecord: string | null,
 ): Promise<{ uri: string; cid: string }> => {
   // A PDS has returned a bare 500 on this write before, with a payload it had
   // no reason to reject. Retry on 5xx; anything else is raised immediately.
+  let answerLost = false
   for (let attempt = 1; ; attempt++) {
     try {
       const res = await agent.com.atproto.repo.putRecord({
@@ -133,13 +173,22 @@ const putWithRetry = async (
         collection: 'app.bsky.feed.generator',
         rkey,
         record,
-        ...(swapRecord ? { swapRecord } : {}),
+        swapRecord,
       })
-      return res.data
+      return { uri: res.data.uri, cid: res.data.cid }
     } catch (err: any) {
+      // A 5xx can be the answer to a write that went through. The retry then
+      // trips over our own record, so before calling it a conflict, look.
+      if (err?.error === 'InvalidSwap' && answerLost) {
+        const now = await findFeedRecord(publisherDid, rkey, agent)
+        if (now && isDeepStrictEqual(wire(now.value), wire({ $type: now.value?.$type, ...record }))) {
+          return { uri: now.uri, cid: now.cid }
+        }
+      }
       const status = err?.status ?? 0
       if (status < 500 || attempt >= 4) throw err
-      await new Promise((r) => setTimeout(r, attempt * 2000))
+      answerLost = true
+      await new Promise((r) => setTimeout(r, attempt * PUT_RETRY.baseMs))
     }
   }
 }
@@ -147,7 +196,7 @@ const putWithRetry = async (
 // Keeps restoreFeed truthful. Those two files are the canonical restore pair,
 // and letting them drift from what is live is how a restore quietly puts back
 // something that was never there.
-const refreshRestorePair = (rkey: string, written: { uri: string; cid: string }, record: any, avatar?: Buffer) => {
+export const refreshRestorePair = (rkey: string, written: { uri: string; cid: string }, record: any, avatar?: Buffer) => {
   const dir = DATA_DIR()
   try {
     fs.writeFileSync(
@@ -161,7 +210,8 @@ const refreshRestorePair = (rkey: string, written: { uri: string; cid: string },
   }
 }
 
-const backupBefore = (rkey: string, stamp: string, record: any, avatar?: Buffer) => {
+export const backupBefore = (rkey: string, record: any, avatar?: Buffer) => {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, 'Z')
   try {
     const dir = path.join(DATA_DIR(), `record-backup-${stamp}`)
     fs.mkdirSync(dir, { recursive: true })
@@ -170,6 +220,32 @@ const backupBefore = (rkey: string, stamp: string, record: any, avatar?: Buffer)
     return dir
   } catch {
     return null
+  }
+}
+
+const checkAvatar = (bytes: Buffer) => {
+  sniffMime(bytes)
+  if (bytes.length > MAX_BLOB_BYTES) {
+    throw new Error(`avatar is ${bytes.length} bytes; the lexicon allows ${MAX_BLOB_BYTES}`)
+  }
+}
+
+// The outgoing avatar blob is saved BEFORE the write, because the PDS
+// garbage-collects a blob within minutes of losing its last reference. One
+// logo has already been lost exactly this way — so no copy, no write. The one
+// exception is a blob the PDS itself says is gone: there is nothing to save.
+export const currentAvatar = async (publisherDid: string, record: any): Promise<Buffer | undefined> => {
+  if (!record.avatar) return undefined
+  const ref = blobLink(record.avatar)
+  try {
+    if (!ref) throw new Error('its CID could not be read')
+    return await fetchBlob(publisherDid, ref)
+  } catch (err: any) {
+    if (err?.error === 'BlobNotFound') return undefined
+    throw new Error(
+      `could not save a copy of the current avatar first (${err?.message ?? err}) — ` +
+        `nothing was changed. Try again.`,
+    )
   }
 }
 
@@ -186,7 +262,8 @@ export const updateFeedRecord = async (
   edit: RecordEdit,
 ): Promise<{ uri: string; cid: string; changed: string[]; backup: string | null }> => {
   const existing = await getFeedRecord(publisherDid, rkey, agent)
-  const record = existing.value
+  // A copy: `existing` is what the backup below writes, and it has to stay as it was.
+  const record = { ...existing.value }
   const changed: string[] = []
 
   if (edit.displayName !== undefined && edit.displayName !== record.displayName) {
@@ -202,39 +279,30 @@ export const updateFeedRecord = async (
     changed.push('description')
   }
 
-  // The outgoing avatar blob is downloaded BEFORE the write, because the PDS
-  // garbage-collects a blob within minutes of losing its last reference. One
-  // logo has already been lost exactly this way.
-  let outgoing: Buffer | undefined
-  const oldRef = blobLink(record.avatar)
-  if (edit.avatar && oldRef) {
-    try {
-      outgoing = await fetchBlob(publisherDid, oldRef)
-    } catch {
-      outgoing = undefined
-    }
+  if (edit.avatar) checkAvatar(edit.avatar)
+  if (!changed.length && !edit.avatar) throw new Error('nothing to change')
+
+  const outgoing = edit.avatar ? await currentAvatar(publisherDid, record) : undefined
+  const backup = backupBefore(rkey, existing, outgoing)
+  if (outgoing && !backup) {
+    throw new Error(
+      `could not write a copy of the current avatar to ${DATA_DIR()} — nothing was changed`,
+    )
   }
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, 'Z')
-  const backup = backupBefore(rkey, stamp, existing, outgoing)
 
   let uploaded: Buffer | undefined
   if (edit.avatar) {
-    const mimeType = sniffMime(edit.avatar)
-    if (edit.avatar.length > MAX_BLOB_BYTES) {
-      throw new Error(
-        `avatar is ${edit.avatar.length} bytes; the lexicon allows ${MAX_BLOB_BYTES}`,
-      )
-    }
-    const res = await agent.com.atproto.repo.uploadBlob(edit.avatar, { encoding: mimeType })
+    const res = await agent.com.atproto.repo.uploadBlob(edit.avatar, {
+      encoding: sniffMime(edit.avatar),
+    })
     record.avatar = res.data.blob
     uploaded = edit.avatar
     changed.push('avatar')
   }
 
-  if (!changed.length) throw new Error('nothing to change')
-
   // swapRecord: fail rather than clobber an edit made between read and write.
-  const written = await putWithRetry(agent, publisherDid, rkey, record, existing.cid || undefined)
+  if (!existing.cid) throw new Error('the PDS did not say which version of the record is live')
+  const written = await putFeedRecord(agent, publisherDid, rkey, record, existing.cid)
   refreshRestorePair(rkey, written, record, uploaded)
   return { ...written, changed, backup }
 }
@@ -262,14 +330,7 @@ export const createFeedRecord = async (
 
   // Refuse to overwrite an existing feed. putRecord would happily replace one,
   // and a feed record carries its likes and subscribers with its URI.
-  let exists = false
-  try {
-    await getFeedRecord(publisherDid, rkey, agent)
-    exists = true
-  } catch {
-    exists = false
-  }
-  if (exists) {
+  if (await findFeedRecord(publisherDid, rkey, agent)) {
     throw new Error(
       `a feed record already exists at rkey "${rkey}". Creating over it would ` +
         `replace a live feed — pick another key.`,
@@ -283,17 +344,14 @@ export const createFeedRecord = async (
   }
   if (edit.description) record.description = edit.description
   if (edit.avatar) {
-    const mimeType = sniffMime(edit.avatar)
-    if (edit.avatar.length > MAX_BLOB_BYTES) {
-      throw new Error(
-        `avatar is ${edit.avatar.length} bytes; the lexicon allows ${MAX_BLOB_BYTES}`,
-      )
-    }
-    const res = await agent.com.atproto.repo.uploadBlob(edit.avatar, { encoding: mimeType })
+    checkAvatar(edit.avatar)
+    const res = await agent.com.atproto.repo.uploadBlob(edit.avatar, {
+      encoding: sniffMime(edit.avatar),
+    })
     record.avatar = res.data.blob
   }
 
-  const written = await putWithRetry(agent, publisherDid, rkey, record)
+  const written = await putFeedRecord(agent, publisherDid, rkey, record, null)
   refreshRestorePair(rkey, written, record, edit.avatar)
   return written
 }
@@ -340,7 +398,7 @@ export const checkIdentity = async (
         'A did:web identity carries the hostname inside the DID itself.',
     }
   }
-  const res = await fetch(`https://plc.directory/${encodeURIComponent(serviceDid)}`)
+  const res = await request(`https://plc.directory/${encodeURIComponent(serviceDid)}`)
   if (!res.ok) throw new Error(`plc.directory: HTTP ${res.status}`)
   const doc = (await res.json()) as any
   const services: any[] = doc.service ?? []

@@ -8,6 +8,7 @@ import { StatusSnapshot, shortDigest } from './adminStatus'
 import { ActivitySnapshot } from './adminActivity'
 import { ADMIN_PAGE } from './adminPage'
 import { resolvePostRef, resolveListRef } from './adminResolve'
+import { proveTerminates } from './adminLab'
 import { probeInstances } from './adminJetstream'
 import {
   generateSecret,
@@ -55,9 +56,11 @@ import {
 //   GET  /filters              the config as it is on disk   [guarded]
 //   POST /filters/validate     is this candidate loadable?   [guarded]
 //
-// There is still deliberately no write endpoint. Writing is available
-// in-process through writeFilters(); putting it on HTTP is the next step and
-// deserves its own review rather than a quiet addition to a status page.
+//   PUT  /filters              save it                      [guarded, rw box only]
+//
+// The rest — the record editor, the wizard, the lab, whyNot, the post delete —
+// is below, each behind the same guard, and everything that writes also behind
+// `writable`.
 
 // Read per request, never captured at module load: an import is evaluated
 // before anything that sets the variable afterwards, which silently pinned this
@@ -150,17 +153,31 @@ const securityHeaders: express.RequestHandler = (_req, res, next) => {
 export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router => {
   const router = express.Router()
   router.use(securityHeaders)
-  router.use(express.json({ limit: '1mb' }))
+  // An avatar arrives base64 in the body and does not fit 1 MB. Those routes
+  // bring their own parser, BEHIND the guard, so this one must leave them alone:
+  // the first parser to see a body decides.
+  const smallJson = express.json({ limit: '1mb' })
+  router.use((req, res, next) =>
+    req.method === 'POST' && /^\/(feeds|feed\/[^/]+\/record)\/?$/.test(req.path)
+      ? next()
+      : smallJson(req, res, next),
+  )
 
-  // A malformed body must not fall through to express's HTML error page: every
-  // client here speaks JSON and would report "unexpected token <" instead.
-  router.use(((err, _req, res, next) => {
-    if (err) {
-      res.status(400).json({ ok: false, error: 'malformed request body' })
+  // A body that cannot be read must not fall through to express's HTML error
+  // page: every client here speaks JSON and would report "unexpected token <".
+  // Mounted again at the end, for the parsers that sit on single routes.
+  const bodyErrors: express.ErrorRequestHandler = (err, _req, res, next) => {
+    if (!err) return next()
+    if (err.type === 'entity.too.large') {
+      res.status(413).json({
+        ok: false,
+        error: `that is too large — the limit here is ${Math.round(err.limit / 1024 / 1024)} MB`,
+      })
       return
     }
-    next()
-  }) as express.ErrorRequestHandler)
+    res.status(400).json({ ok: false, error: 'malformed request body' })
+  }
+  router.use(bodyErrors)
 
   if (opts.page) {
     router.get('/', (_req, res) => {
@@ -192,8 +209,6 @@ export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router
     const { publisherDid, serviceDid, hostname, subscriptionEndpoint } = opts.identity
     const user = opts.auth ? opts.auth.user : 'admin'
     const auth = opts.auth
-    // An avatar arrives base64 in the body, which does not fit the 1 MB limit
-    // the rest of the router uses, so these routes bring their own parser.
     const bigJson = express.json({ limit: '4mb' })
 
     const creds = (body: any) => {
@@ -331,15 +346,17 @@ export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router
         res.status(400).json({ ok: false, error: 'no password is configured to check against' })
         return
       }
-      if (!(await auth.verifyPassword(body.password))) {
-        res.status(401).json({ ok: false, error: 'wrong password' })
-        return
-      }
       // A broken secret cannot be proved against, and demanding a code from it
       // would make the file impossible to remove from here — which is exactly
       // when you most need to.
-      if (cfg.secret && !verifyTotp(cfg.secret, body.code).ok) {
-        res.status(401).json({ ok: false, error: 'wrong or expired code' })
+      const verdict = await auth.reauthenticate(
+        req,
+        { password: body.password, code: body.code },
+        cfg.secret,
+      )
+      if (!verdict.ok) {
+        if (verdict.retryAfterSec) res.set('Retry-After', String(verdict.retryAfterSec))
+        res.status(verdict.status).json({ ok: false, error: verdict.error })
         return
       }
       clearSecret()
@@ -448,6 +465,7 @@ export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router
         const candidate = JSON.parse(JSON.stringify(current))
         candidate.feeds[rkey] = body.feed
         validateFilters(candidate)
+        await proveTerminates(candidate, current)
 
         const avatar = decodeImage(body.avatarBase64)
         const agent = await login(handle, password)
@@ -457,15 +475,28 @@ export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router
           avatar,
         })
 
+        // Signing in and publishing took seconds, and the file may have been
+        // edited meanwhile. Add the feed to what is there NOW: writing the copy
+        // read at the start would undo that edit.
+        const latestBuf = fs.readFileSync(file)
+        const latest = JSON.parse(latestBuf.toString('utf8'))
+        if (latest.feeds?.[rkey]) {
+          throw new Error(`filters.json gained a feed called "${rkey}" meanwhile`)
+        }
+        latest.feeds[rkey] = body.feed
+        validateFilters(latest)
         const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, 'Z')
         backupCurrent(file, stamp)
-        writeFilters(candidate, file)
+        writeFilters(latest, file)
         console.log(`admin: feed ${rkey} created — restart required to route it`)
         res.json({
           ok: true,
           rkey,
           uri: published.uri,
-          digest: shortDigest(fs.readFileSync(file)),
+          // Only when the caller has seen everything the file now holds. If it
+          // was edited meanwhile, the caller's copy is out of date and must not
+          // be handed the digest that says otherwise.
+          digest: shortDigest(latestBuf) === currentDigest ? shortDigest(fs.readFileSync(file)) : null,
           restartRequired: true,
           note:
             'The record is published and the config is written, but the feed is ' +
@@ -541,7 +572,7 @@ export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router
     }
   })
 
-  router.put('/filters', guard, (req, res) => {
+  router.put('/filters', guard, async (req, res) => {
     if (!opts.writable) {
       res.status(403).json({
         ok: false,
@@ -555,6 +586,11 @@ export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router
     const body: any = req.body ?? {}
     const file = filtersPath()
     try {
+      // Before the digest is compared: everything from there to the write has
+      // to happen in one go, and this part takes time.
+      validateFilters(body.filters)
+      await proveTerminates(body.filters, JSON.parse(fs.readFileSync(file, 'utf8')))
+
       const currentBuf = fs.readFileSync(file)
       const currentDigest = shortDigest(currentBuf)
       if (body.expectedDigest !== currentDigest) {
@@ -759,6 +795,7 @@ export const createAdminRouter = (opts: AdminRouterOptions = {}): express.Router
     }
   })
 
+  router.use(bodyErrors)
   return router
 }
 

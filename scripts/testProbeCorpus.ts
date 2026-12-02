@@ -117,10 +117,13 @@ check('case is ignored by default',
 check('...and honoured when i is dropped',
   runProbe(CORPUS, { flags: 'mu', candidates: [{ name: 'c', pattern: 'SCREENSHOT' }] })
     .candidates[0].hits === 0)
-// m is on by default because each alt is its own line in the joined haystack,
-// which is what lets ^…$ pin a bot's stock caption.
-check('^ anchors per LINE by default',
+// The default has to be the one filters.json uses. It was imu here and iu
+// there, so a line-anchored rule measured as working and then matched nothing.
+check('^ means the start of the post unless m is asked for, as in filters.json',
   runProbe(CORPUS, { candidates: [{ name: 'c', pattern: '^a drawing of a cat$' }] })
+    .candidates[0].hits === 0)
+check('...and with m, of a line, which each alt is',
+  runProbe(CORPUS, { flags: 'imu', candidates: [{ name: 'c', pattern: '^a drawing of a cat$' }] })
     .candidates[0].hits === 1)
 check('target text alone does not see the alt',
   runProbe(CORPUS, { target: 'text', candidates: [{ name: 'c', pattern: 'a drawing of' }] })

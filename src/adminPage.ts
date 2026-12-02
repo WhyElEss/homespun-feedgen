@@ -683,8 +683,8 @@ export const ADMIN_PAGE = `<!doctype html>
     if (!narrow) user.focus();
   }
 
-  // The session idles out after an hour, and the editor is very often the only
-  // copy of an edit in progress. Replacing the whole page with the login form is
+  // A session ends — thirty days after sign-in, or when it is revoked — and the
+  // editor is very often the only copy of an edit in progress. Replacing the whole page with the login form is
   // the right answer when there is nothing to lose and a destructive one when
   // there is — so which happens depends on whether there is unsaved work.
   //
@@ -773,6 +773,8 @@ export const ADMIN_PAGE = `<!doctype html>
     });
     var logout = h('button', { text: 'Sign out' });
     logout.addEventListener('click', function () {
+      if (editor && editor.isDirty() &&
+          !confirm('Discard unsaved changes and sign out?')) return;
       api('logout', {}).then(function () { renderLogin('Signed out.'); });
     });
     var refresh = h('button', { text: 'Refresh' });
@@ -1407,6 +1409,9 @@ export const ADMIN_PAGE = `<!doctype html>
   // Block ORDER carries no meaning here either — includes are OR'd against each
   // other and so are excludes — so there is nothing to drag.
   function renderConfigEditor(s, hosts) {
+    // Bumped whenever the draft is replaced. An async answer that finds it
+    // moved on is about another feed, or an older draft, and is dropped.
+    var epoch = 0;
     var full = null, digest = null, writable = false, key = null, draft = null;
     // A snapshot of the open feed as it was loaded or last saved. Anything
     // else means unsaved work, which freezes the status refresh.
@@ -1518,6 +1523,7 @@ export const ADMIN_PAGE = `<!doctype html>
     var lastWhy = null;
     var redrawWhy = function () {};
     var resetDelete = function () {};
+    var resetProbe = function () {};
 
     // The two things on this tab that WRITE go first, ahead of the two
     // diagnostics: a control buried under two read-only panels is the "nobody
@@ -2233,7 +2239,8 @@ export const ADMIN_PAGE = `<!doctype html>
         draft.gifPosts || 'allow',
         [['allow', 'allow them'], ['exclude', 'remove them'], ['only', 'ONLY them']],
         function (v) { draft.gifPosts = v; },
-        'Tenor links and bare .gif URLs.'));
+        'Picked from the GIF button (Tenor and KLIPY links, bare .gif URLs) or ' +
+        'uploaded as a GIF.'));
 
       blocks.appendChild(selectBlock('Remove if — item has NO picture or video',
         draft.mediaPosts || 'allow',
@@ -2284,10 +2291,12 @@ export const ADMIN_PAGE = `<!doctype html>
         if (!v) { listText(''); return; }
         listBtn.disabled = true;
         listText('Resolving…');
+        var asked = epoch;
         call('resolve/list', { body: { input: v } }).then(function (r) {
           return r.json().then(function (b) { return { status: r.status, body: b }; });
         }).then(function (res) {
           listBtn.disabled = false;
+          if (asked !== epoch || listUri.value.trim() !== v) return;
           if (res.status !== 200) { listText(res.body.error, true); return; }
           var l = res.body.list;
           listUri.value = l.uri;
@@ -2390,10 +2399,12 @@ export const ADMIN_PAGE = `<!doctype html>
         if (!v) { pinText(''); return; }
         pinBtn.disabled = true;
         pinText('Resolving…');
+        var asked = epoch;
         call('resolve/post', { body: { input: v } }).then(function (r) {
           return r.json().then(function (b) { return { status: r.status, body: b }; });
         }).then(function (res) {
           paintPin();
+          if (asked !== epoch || pin.value.trim() !== v) return;
           if (res.status !== 200) { pinText(res.body.error, true); return; }
           var post = res.body.post;
           pin.value = post.uri; applyPin(post.uri); pinRemoved = null;
@@ -2791,8 +2802,13 @@ export const ADMIN_PAGE = `<!doctype html>
       var out = h('div', { class: 'msg', role: 'status' });
       var body = h('div', {}, []);
 
+      resetProbe = function () {
+        btn.disabled = false; body.innerHTML = '';
+        out.className = 'msg'; out.textContent = '';
+      };
       function run() {
         if (!pat.value.trim()) return;
+        var asked = epoch;
         btn.disabled = true; body.innerHTML = '';
         out.className = 'msg';
         out.textContent = 'Counting — the first run for a feed fetches its posts…';
@@ -2800,12 +2816,14 @@ export const ADMIN_PAGE = `<!doctype html>
           flags: sensitive ? 'u' : 'iu', target: target.value } }).then(function (r) {
           return r.json().then(function (b) { return { status: r.status, body: b }; });
         }).then(function (res) {
+          if (asked !== epoch) return;
           btn.disabled = false;
           if (res.status !== 200) {
             out.className = 'msg bad'; out.textContent = res.body.error; return;
           }
           out.textContent = ''; show(res.body.result);
         }).catch(function (e) {
+          if (asked !== epoch) return;
           btn.disabled = false;
           out.className = 'msg bad'; out.textContent = 'Network error: ' + e.message;
         });
@@ -2825,7 +2843,8 @@ export const ADMIN_PAGE = `<!doctype html>
         ]));
         if (r.hits && r.wouldExceedAutoPurgeCap) {
           body.appendChild(h('p', { class: 'msg warn', role: 'status', text:
-            'As an exclude this would be over the auto-purge cap (25 posts or 5%), ' +
+            'As an exclude this would be over the auto-purge cap (5% of the feed, but ' +
+            'never less than 5 posts or more than 25), ' +
             'so the sweep would be withheld rather than applied.' }));
         }
         body.appendChild(h('p', { class: 'small muted', text: r.note }));
@@ -3374,7 +3393,12 @@ export const ADMIN_PAGE = `<!doctype html>
                 : '');
               return;
             }
-            digest = res.body.digest;
+            // No digest means the file also holds an edit this page has not
+            // seen. Keeping the old one makes the next Save say so.
+            if (res.body.digest) {
+              digest = res.body.digest;
+              full.feeds[res.body.rkey] = feed;
+            }
             out.className = 'msg ok';
             out.textContent = 'Created ' + res.body.rkey + '.\\n' + res.body.note;
           }).catch(function (e) {
@@ -3411,6 +3435,8 @@ export const ADMIN_PAGE = `<!doctype html>
 
     function selectFeed(k) {
       key = k;
+      // Answers asked for before this belong to what was on screen then.
+      epoch++;
       var stat = (s.feeds || []).filter(function (x) { return x.key === k; })[0];
       pickerNote.textContent = k + (stat ? ' — ' + stat.rows + ' posts stored' : '');
       draft = JSON.parse(JSON.stringify(full.feeds[k] || {}));
@@ -3425,6 +3451,7 @@ export const ADMIN_PAGE = `<!doctype html>
       recordHost.appendChild(recordCard());
       showDirty();
       redrawWhy();
+      resetProbe();
       // whyNot re-answers for the new feed; this one cannot, because its answer
       // was about whether the PREVIOUS feed held the post. Cleared instead, so
       // no red button survives a feed switch.
@@ -3527,11 +3554,13 @@ export const ADMIN_PAGE = `<!doctype html>
       // Same reason as Measure: the bar is reachable from every tab, the block
       // it writes into is on this one.
       showTab('filters');
+      var asked = epoch;
       busy(true); results.innerHTML = ''; say('Validating…');
       call('filters/validate', { body: assembled() }).then(function (r) {
         return r.json().then(function (b) { return { status: r.status, body: b }; });
       }).then(function (res) {
         busy(false); say('');
+        if (asked !== epoch) return;
         if (res.status !== 200) { renderRefused(res.body.error); return; }
         var me = res.body.feeds.filter(function (f) { return f.key === key; })[0] || {};
         renderValidation(me);
@@ -3543,6 +3572,7 @@ export const ADMIN_PAGE = `<!doctype html>
       // this one. Rendering it where nobody is looking would be worse than the
       // scroll it replaced.
       showTab('filters');
+      var asked = epoch;
       busy(true); btnMeasure.textContent = 'Measuring…'; results.innerHTML = '';
       say('Measuring against stored posts — the first run for a feed fetches them ' +
           'from the AppView and can take a while…');
@@ -3550,6 +3580,7 @@ export const ADMIN_PAGE = `<!doctype html>
         return r.json().then(function (b) { return { status: r.status, body: b }; });
       }).then(function (res) {
         busy(false);
+        if (asked !== epoch) { say(''); return; }
         if (res.status !== 200) { say(res.body.error, 'bad'); return; }
         say(''); renderLab(res.body.result);
       }).catch(function (e) { busy(false); say('Network error: ' + e.message, 'bad'); });
@@ -3561,6 +3592,9 @@ export const ADMIN_PAGE = `<!doctype html>
       // Unsaved changes card — and unlike the dialog it names what is actually
       // about to change. The write is backed up, digest-guarded and validated
       // before it lands; the auto-purge that follows has its own safety cap.
+      // What is SENT, not what is on screen when the answer comes back: by then
+      // more may have been typed, or another feed opened.
+      var sentKey = key, sent = JSON.stringify(draft), asked = epoch;
       busy(true); btnSave.textContent = 'Saving…'; say('Saving…');
       call('filters', { method: 'PUT', body: { filters: assembled(), expectedDigest: digest } })
         .then(function (r) {
@@ -3569,8 +3603,13 @@ export const ADMIN_PAGE = `<!doctype html>
           busy(false);
           if (res.status !== 200) { say(res.body.error, 'bad'); return; }
           digest = res.body.digest;
-          full.feeds[key] = JSON.parse(JSON.stringify(draft));
-          pristine = JSON.stringify(draft);
+          full.feeds[sentKey] = JSON.parse(sent);
+          if (key === sentKey) {
+            // Left and come back to: the draft was rebuilt from the config as
+            // it was before this save.
+            if (asked !== epoch && !isDirty()) selectFeed(sentKey);
+            else pristine = sent;
+          }
           showDirty();
           say('Saved. New digest ' + digest + '\\n' + res.body.note, 'ok');
         }).catch(function (e) { busy(false); say('Network error: ' + e.message, 'bad'); });
@@ -3592,10 +3631,10 @@ export const ADMIN_PAGE = `<!doctype html>
       ]));
       if (r.wouldExceedAutoPurgeCap) {
         results.appendChild(h('p', { class: 'msg bad', role: 'status', text:
-          'This is over the auto-purge safety cap (25 posts or 5%). The cleanup ' +
-          'would REFUSE to apply it and log the refusal instead, so the posts ' +
-          'would sit in the feed until someone looks. On a small feed even one ' +
-          'post can cross the 5% line — check the count, not just the colour.' }));
+          'This is over the auto-purge safety cap (5% of the feed, but never ' +
+          'less than 5 posts or more than 25). The cleanup would REFUSE to apply ' +
+          'it and log the refusal instead, so the posts would sit in the feed ' +
+          'until someone looks.' }));
       }
       if (r.unretrievable) {
         results.appendChild(h('p', { class: 'msg warn', role: 'status', text:
@@ -3625,29 +3664,10 @@ export const ADMIN_PAGE = `<!doctype html>
       }
     }
 
-    // Cmd/Ctrl+S. This is a config editor; the hand does it anyway, and without
-    // this the browser answers by offering to save the HTML.
-    if (document.addEventListener) {
-      document.addEventListener('keydown', function (e) {
-        if (e.key !== 's' || !(e.metaKey || e.ctrlKey)) return;
-        if (e.preventDefault) e.preventDefault();
-        if (!btnSave.disabled && isDirty()) saveNow();
-      });
-    }
-    // Closing the tab is the one exit that was silent. Reload and switching
-    // feeds both ask; this did not, and the draft is the only copy.
-    if (typeof window !== 'undefined' && window.addEventListener) {
-      window.addEventListener('beforeunload', function (e) {
-        if (!isDirty()) return;
-        e.preventDefault();
-        e.returnValue = '';
-        return '';
-      });
-    }
-
     load();
     return {
       isDirty: isDirty,
+      saveKey: function () { if (!btnSave.disabled && isDirty()) saveNow(); },
       // Used by the feed table on the Status tab. Switching still asks before
       // throwing a draft away — that is destructive and leaves no record.
       select: function (k) {
@@ -3659,6 +3679,30 @@ export const ADMIN_PAGE = `<!doctype html>
     };
   }
 
+
+  // Bound once for the life of the page and asking whichever editor is there
+  // now. Bound per editor they outlived it: after signing out, Cmd+S still
+  // saved and closing the tab still asked about a draft nobody could see.
+  //
+  // Cmd/Ctrl+S: this is a config editor; the hand does it anyway, and without
+  // this the browser answers by offering to save the HTML.
+  if (document.addEventListener) {
+    document.addEventListener('keydown', function (e) {
+      if (!editor || e.key !== 's' || !(e.metaKey || e.ctrlKey)) return;
+      if (e.preventDefault) e.preventDefault();
+      editor.saveKey();
+    });
+  }
+  // Closing the tab is the one exit that was silent. Reload and switching
+  // feeds both ask; this did not, and the draft is the only copy.
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('beforeunload', function (e) {
+      if (!editor || !editor.isDirty()) return;
+      e.preventDefault();
+      e.returnValue = '';
+      return '';
+    });
+  }
 
   // Every public Jetstream instance, with its measured lag and the exact way to
   // move to one. The lag matters because an instance can fall HOURS behind while

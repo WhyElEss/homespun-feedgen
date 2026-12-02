@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
+import net from 'node:net'
 import express from 'express'
 import { verifyTotp, TotpConfig } from './adminTotp'
 
@@ -26,10 +27,12 @@ import { verifyTotp, TotpConfig } from './adminTotp'
 //   * a session is bound to the credentials it was created with. Change the
 //     password hash (or a .env second factor) and every existing session is
 //     void on the next request;
-//   * failed logins are rate limited per IP *and* globally. The per-IP limit is
-//     the useful one behind the tunnel, where Cloudflare gives us a real client
-//     address; the global one is what still holds if someone reaches the service
-//     directly and forges that header.
+//   * failed logins are rate limited per client *and* globally, and an attempt
+//     is counted when it ARRIVES, not when its hash is finished: counting
+//     afterwards let every guess that came in meanwhile through. A client is an
+//     IPv4 address or an IPv6 /64. The global limit is what still holds against
+//     many addresses; a client that holds a live session is judged by its own
+//     limit only, so a stranger cannot lock the operator out.
 //
 // No dependencies beyond node's crypto: every added package is another thing to
 // rebuild on two boxes and another supply-chain surface on a public repo.
@@ -40,7 +43,34 @@ const SCRYPT_P = 1
 const SCRYPT_KEYLEN = 64
 const SCRYPT_MAXMEM = 64 * 1024 * 1024
 
-const scrypt = (
+// Each hash takes ~16 MB and a core for a tenth of a second on a Pi, in the
+// process that also ingests the firehose. The rest wait their turn.
+const MAX_CONCURRENT_HASHES = 2
+let hashing = 0
+const waiting: (() => void)[] = []
+
+const scrypt = async (
+  password: string,
+  salt: Buffer,
+  params: { N: number; r: number; p: number; keylen: number },
+): Promise<Buffer> => {
+  if (hashing >= MAX_CONCURRENT_HASHES) {
+    // The slot is handed over, not released and re-taken, so a newcomer cannot
+    // slip in between.
+    await new Promise<void>((resolve) => waiting.push(resolve))
+  } else {
+    hashing++
+  }
+  try {
+    return await runScrypt(password, salt, params)
+  } finally {
+    const next = waiting.shift()
+    if (next) next()
+    else hashing--
+  }
+}
+
+const runScrypt = (
   password: string,
   salt: Buffer,
   params: { N: number; r: number; p: number; keylen: number },
@@ -234,6 +264,23 @@ const clientIp = (req: express.Request): string => {
   return req.socket.remoteAddress ?? 'unknown'
 }
 
+// What the limiter counts by. One IPv6 customer holds a whole /64, so counting
+// single addresses would give them 2^64 fresh starts; and an IPv4 address
+// written as ::ffff:a.b.c.d is the same client as a.b.c.d.
+const limiterKey = (ip: string): string => {
+  if (!net.isIPv6(ip)) return ip
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)
+  if (mapped) return mapped[1]
+  const [head, tail] = ip.split('%')[0].split('::')
+  const left = head ? head.split(':') : []
+  const right = tail ? tail.split(':') : []
+  const full =
+    tail === undefined
+      ? left
+      : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right]
+  return full.slice(0, 4).map((h) => parseInt(h, 16).toString(16)).join(':') + '::/64'
+}
+
 // A cookie may only be marked Secure when the browser reached us over HTTPS —
 // set it on a plain-HTTP LAN visit and the browser silently drops the cookie,
 // which looks exactly like a broken login.
@@ -254,6 +301,10 @@ const sameOrigin = (req: express.Request): boolean => {
   }
 }
 
+export type AuthVerdict =
+  | { ok: true }
+  | { ok: false; status: number; error: string; needsTotp?: boolean; retryAfterSec?: number }
+
 export type AdminAuth = {
   guard: express.RequestHandler
   routes: express.Router
@@ -266,8 +317,13 @@ export type AdminAuth = {
   // The configured account name, so routes that build an enrolment URI can
   // label it with something meaningful.
   user: string
-  // Re-checking the password for a step that must not ride on a session alone.
-  verifyPassword: (given: unknown) => Promise<boolean>
+  // Re-checking both factors for a step that must not ride on a session alone,
+  // under the same limiter and the same spent-code rule as signing in.
+  reauthenticate: (
+    req: express.Request,
+    given: { password: unknown; code: unknown },
+    secret: string | undefined,
+  ) => Promise<AuthVerdict>
   // Whether the login form should ask for a code. Revealed unauthenticated,
   // which costs nothing: one login attempt would tell you the same.
   totpRequired: () => boolean
@@ -279,8 +335,11 @@ export const createAdminAuth = (opts: AuthOptions): AdminAuth => {
   // Keyed by sha256(token). The token itself exists only in the browser.
   const sessions = new Map<string, Session>()
   let persistedAt = new Map<string, number>()
-  // The last TOTP step accepted. A code is good once — see verifyTotp.
-  let lastTotpStep: number | undefined
+  // The last TOTP step accepted. A code is good once — see verifyTotp — and it
+  // is saved with the sessions, or a restart would make it good twice. Tied to
+  // a fingerprint of the secret: a newly enrolled one has spent nothing.
+  let spentTotp: { step: number; secret: string } | undefined
+  const totpFingerprint = (secret: string) => sha256(`feedgen-admin-totp|${secret}`).slice(0, 16)
   const failuresByIp = new Map<string, { count: number; first: number }>()
   let globalFailures = { count: 0, first: 0 }
 
@@ -296,7 +355,7 @@ export const createAdminAuth = (opts: AuthOptions): AdminAuth => {
     const out: Record<string, Session> = {}
     for (const [key, s] of sessions) out[key] = s
     try {
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, sessions: out }, null, 2) + '\n', {
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, spentTotp, sessions: out }, null, 2) + '\n', {
         mode: 0o600,
       })
       fs.renameSync(tmp, file)
@@ -322,6 +381,10 @@ export const createAdminAuth = (opts: AuthOptions): AdminAuth => {
     if (raw !== undefined) {
       try {
         const parsed = JSON.parse(raw)
+        const spent = parsed?.spentTotp
+        if (Number.isInteger(spent?.step) && typeof spent?.secret === 'string') {
+          spentTotp = { step: spent.step, secret: spent.secret }
+        }
         let dropped = 0
         for (const [key, v] of Object.entries<any>(parsed?.sessions ?? {})) {
           const s: Session = {
@@ -366,20 +429,44 @@ export const createAdminAuth = (opts: AuthOptions): AdminAuth => {
   }
 
   const lockedOut = (ip: string, now: number): boolean => {
-    const perIp = failuresByIp.get(ip)
+    const key = limiterKey(ip)
+    const perIp = failuresByIp.get(key)
     if (perIp && perIp.count >= cfg.maxFailuresPerIp) return true
-    return globalFailures.count >= cfg.maxFailuresGlobal
+    if (globalFailures.count < cfg.maxFailuresGlobal) return false
+    // Someone else's guessing must not lock out an address that is signed in.
+    return ![...sessions.values()].some((s) => !expired(s, now) && limiterKey(s.ip) === key)
   }
 
-  const recordFailure = (ip: string, now: number) => {
-    const perIp = failuresByIp.get(ip) ?? { count: 0, first: now }
+  // Taken before the hash, given back if the attempt turns out to be good.
+  const reserveAttempt = (ip: string, now: number) => {
+    const key = limiterKey(ip)
+    const perIp = failuresByIp.get(key) ?? { count: 0, first: now }
     perIp.count++
-    failuresByIp.set(ip, perIp)
+    failuresByIp.set(key, perIp)
     if (globalFailures.count === 0) globalFailures.first = now
     globalFailures.count++
-    console.warn(
-      `admin: failed login from ${ip} (${perIp.count} in window, ${globalFailures.count} total)`,
-    )
+    let settled = false
+    return {
+      failed: () => {
+        settled = true
+        console.warn(
+          `admin: failed login from ${ip} (${perIp.count} in window, ${globalFailures.count} total)`,
+        )
+      },
+      passed: () => {
+        if (settled) return
+        settled = true
+        failuresByIp.delete(key)
+        if (globalFailures.count > 0) globalFailures.count--
+      },
+      // Neither: the attempt said nothing about a guess.
+      release: () => {
+        if (settled) return
+        settled = true
+        if (perIp.count > 0) perIp.count--
+        if (globalFailures.count > 0) globalFailures.count--
+      },
+    }
   }
 
   // Hashed before comparing so the comparison is constant time AND does not
@@ -389,6 +476,94 @@ export const createAdminAuth = (opts: AuthOptions): AdminAuth => {
     const a = crypto.createHash('sha256').update(String(given ?? '')).digest()
     const b = crypto.createHash('sha256').update(cfg.user).digest()
     return crypto.timingSafeEqual(a, b)
+  }
+
+  // Both factors, one limiter. `user` is absent when the caller already has a
+  // session and is being asked again.
+  const checkCredentials = async (
+    ip: string,
+    given: { user?: unknown; password: unknown; code: unknown },
+    secondFactor: () => { secret?: string; broken: boolean },
+  ): Promise<AuthVerdict> => {
+    const now = Date.now()
+    if (lockedOut(ip, now)) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'too many attempts — try again later',
+        retryAfterSec: Math.ceil(cfg.failureWindowMs / 1000),
+      }
+    }
+    const attempt = reserveAttempt(ip, now)
+    try {
+      // Hash whatever arrived, even nothing: a wrong name, a malformed field and
+      // a wrong password must cost the same time and reveal the same thing.
+      const password = typeof given.password === 'string' ? given.password : ''
+      const usable = password.length > 0 && password.length <= 1024
+      const matches = await verifyPassword(usable ? password : ' ', cfg.passwordHash)
+      const userOk = given.user === undefined || sameUser(given.user)
+      if (!(userOk && usable && matches)) {
+        attempt.failed()
+        return {
+          ok: false,
+          status: 401,
+          error: given.user === undefined ? 'wrong password' : 'wrong username or password',
+        }
+      }
+
+      // Only now, with the first factor proved, does the second one get asked
+      // about — a wrong password must never reveal anything about the code.
+      const totp = secondFactor()
+      if (totp.broken) {
+        console.error('admin: the TOTP secret is unusable — login refused, remove the file to disable 2FA')
+        return {
+          ok: false,
+          status: 401,
+          error:
+            'two-factor is configured but its secret cannot be read. Delete ' +
+            'data/admin-totp.json on the box to turn it off.',
+        }
+      }
+      if (totp.secret) {
+        const fp = totpFingerprint(totp.secret)
+        const verdict = verifyTotp(totp.secret, String(given.code ?? ''), {
+          lastUsedStep: spentTotp?.secret === fp ? spentTotp.step : undefined,
+        })
+        if (!verdict.ok) {
+          attempt.failed()
+          if (verdict.replay) {
+            console.warn(`admin: TOTP code reused from ${ip} — refused`)
+          } else if (verdict.step !== null) {
+            console.warn(`admin: TOTP off by ${verdict.drift} step(s) from ${ip}`)
+          }
+          return {
+            ok: false,
+            status: 401,
+            error: verdict.replay
+              ? 'that code has already been used — wait for the next one'
+              : 'wrong or expired code',
+            needsTotp: true,
+          }
+        }
+        if (verdict.step !== null) {
+          spentTotp = { step: verdict.step, secret: fp }
+          persist()
+        }
+      }
+      attempt.passed()
+      return { ok: true }
+    } finally {
+      attempt.release()
+    }
+  }
+
+  const refuse = (res: express.Response, v: Exclude<AuthVerdict, { ok: true }>) => {
+    if (v.retryAfterSec) res.set('Retry-After', String(v.retryAfterSec))
+    res.status(v.status).json({
+      ok: false,
+      error: v.error,
+      ...(v.needsTotp ? { needsTotp: true } : {}),
+    })
   }
 
   const setCookie = (req: express.Request, res: express.Response, token: string) => {
@@ -466,68 +641,17 @@ export const createAdminAuth = (opts: AuthOptions): AdminAuth => {
       res.status(403).json({ ok: false, error: 'cross-origin request refused' })
       return
     }
-    if (lockedOut(ip, now)) {
-      res
-        .status(429)
-        .set('Retry-After', String(Math.ceil(cfg.failureWindowMs / 1000)))
-        .json({ ok: false, error: 'too many attempts — try again later' })
-      return
-    }
-
     const body: any = req.body ?? {}
-    const password = body.password
-    // Verify even when the field is missing or malformed, so a wrong shape and
-    // a wrong password cost the same time and reveal the same thing. The user
-    // check is folded into the same verdict for the same reason: a wrong name
-    // and a wrong password are indistinguishable from outside.
-    const ok =
-      sameUser(body.user) &&
-      typeof password === 'string' &&
-      password.length > 0 &&
-      password.length <= 1024 &&
-      (await verifyPassword(password, cfg.passwordHash))
-
-    if (!ok) {
-      recordFailure(ip, now)
-      res.status(401).json({ ok: false, error: 'wrong username or password' })
+    const verdict = await checkCredentials(
+      ip,
+      { user: body.user ?? '', password: body.password, code: body.totp },
+      () => (cfg.totp ? cfg.totp() : { broken: false }),
+    )
+    if (!verdict.ok) {
+      refuse(res, verdict)
       return
     }
 
-    // Only now, with the first factor proved, does the second one get asked
-    // about — a wrong password must never reveal anything about the code.
-    const totp = cfg.totp ? cfg.totp() : { source: null, broken: false }
-    if (totp.broken) {
-      console.error('admin: the TOTP secret is unusable — login refused, remove the file to disable 2FA')
-      res.status(401).json({
-        ok: false,
-        error:
-          'two-factor is configured but its secret cannot be read. Delete ' +
-          'data/admin-totp.json on the box to turn it off.',
-      })
-      return
-    }
-    if (totp.secret) {
-      const verdict = verifyTotp(totp.secret, body.totp, { lastUsedStep: lastTotpStep })
-      if (!verdict.ok) {
-        recordFailure(ip, now)
-        if (verdict.replay) {
-          console.warn(`admin: TOTP code reused from ${ip} — refused`)
-        } else if (verdict.step !== null) {
-          console.warn(`admin: TOTP off by ${verdict.drift} step(s) from ${ip}`)
-        }
-        res.status(401).json({
-          ok: false,
-          error: verdict.replay
-            ? 'that code has already been used — wait for the next one'
-            : 'wrong or expired code',
-          needsTotp: true,
-        })
-        return
-      }
-      lastTotpStep = verdict.step ?? lastTotpStep
-    }
-
-    failuresByIp.delete(ip)
     const token = crypto.randomBytes(32).toString('base64url')
     sessions.set(sha256(token), {
       created: now,
@@ -601,11 +725,8 @@ export const createAdminAuth = (opts: AuthOptions): AdminAuth => {
     sessionCount: () => sessions.size,
     revokeOthers,
     user: cfg.user,
-    verifyPassword: async (given: unknown) =>
-      typeof given === 'string' &&
-      given.length > 0 &&
-      given.length <= 1024 &&
-      (await verifyPassword(given, cfg.passwordHash)),
+    reauthenticate: (req, given, secret) =>
+      checkCredentials(clientIp(req), given, () => ({ secret, broken: false })),
     totpRequired: () => {
       const t = cfg.totp ? cfg.totp() : { source: null, broken: false }
       return !!t.secret || t.broken

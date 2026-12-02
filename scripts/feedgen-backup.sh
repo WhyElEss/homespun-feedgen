@@ -54,7 +54,7 @@ if ! ./scripts/backupAll.sh "$BACKUP_DIR"; then
     if [ -n "${NTFY_TOPIC:-}" ]; then
         curl -fsS -m 20 -H "Title: feedgen backup" \
              -d "nightly backup FAILED - check the log on the box" \
-             "https://ntfy.sh/$NTFY_TOPIC" >/dev/null 2>&1 \
+             "${NTFY_URL:-https://ntfy.sh}/$NTFY_TOPIC" >/dev/null 2>&1 \
           || echo "!! could not send the failure notification either"
     fi
     exit 1

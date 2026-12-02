@@ -21,18 +21,18 @@
 # Keep this list in step with .gitignore: the same things are wrong to publish
 # and wrong to bake in.
 
-node_modules
+# A bare name matches at the top only; **/ is what reaches every depth.
+**/node_modules
 .git
 .gitignore
 
 # Runtime state and secrets — mounted or supplied by compose, never copied.
 data
 backups
-.env
-.env.*
-*.bak*
-*.log
+**/.env*
+**/*.bak*
+**/*.log
 
-.DS_Store
+**/.DS_Store
 Dockerfile
 .dockerignore

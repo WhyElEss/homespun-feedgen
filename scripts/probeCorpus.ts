@@ -30,7 +30,9 @@ import { loadFiltersOnce, Target } from '../src/filter'
 //   yarn probeCorpus --feed <rkey> --spec <file.json>
 //   yarn probeCorpus --feed <rkey> --spec <file.json> --json
 //
-//   --flags <iu>       default imu — m because an alt is its own line
+//   --flags <imu>      default iu, the same as a pattern in filters.json. A rule
+//                      anchored to a line (^…$ on an alt) needs m here AND in
+//                      the block it goes into
 //   --target <t>       text | text|alt_text | text|alt_text|link  (default the widest)
 //   --samples <n>      how many matching posts to print per candidate (default 8)
 //   --against <text>   compare with the LIVE exclude whose comment contains this
@@ -95,7 +97,7 @@ export const runProbe = (
   spec: ProbeSpec,
   opts: { samples?: number; againstPattern?: string } = {},
 ): ProbeReport => {
-  const flags = spec.flags ?? 'imu'
+  const flags = spec.flags ?? 'iu'
   const target: Target = spec.target ?? 'text|alt_text|link'
   const samples = opts.samples ?? 8
   const hay = (p: StoredPost) => p.hay[target] ?? ''

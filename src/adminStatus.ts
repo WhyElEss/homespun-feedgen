@@ -3,7 +3,7 @@ import os from 'node:os'
 import crypto from 'node:crypto'
 import { Database } from './db'
 import { Config } from './config'
-import { getFeedKeys, getFeedConfig } from './filter'
+import { getFeedKeys, getRoutedKeys, getFeedConfig } from './filter'
 import { lastGc, GC_INTERVAL_MS } from './gc'
 import { labelStreamState, uncheckedCount } from './labels'
 
@@ -117,7 +117,8 @@ export const collectStatus = async (
   // removed a feed without restarting, which is worth showing rather than
   // hiding — filter.ts only warns about it in the log.
   const configured = getFeedKeys()
-  const keys = [...new Set([...configured, ...byFeed.keys()])].sort()
+  const routed = getRoutedKeys()
+  const keys = [...new Set([...configured, ...routed, ...byFeed.keys()])].sort()
 
   const feeds: FeedStatus[] = keys.map((key) => {
     const conf = getFeedConfig(key)
@@ -125,7 +126,7 @@ export const collectStatus = async (
     return {
       key,
       displayName: conf?.displayName ?? null,
-      routed: configured.includes(key),
+      routed: routed.includes(key),
       rows: Number(stats?.rows ?? 0),
       oldest: stats?.oldest ?? null,
       newest: stats?.newest ?? null,

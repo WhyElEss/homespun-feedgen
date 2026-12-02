@@ -1,5 +1,4 @@
 import { Database } from './db'
-import { DidResolver } from '@atproto/identity'
 import {
   QueryParams,
   OutputSchema as AlgoOutput,
@@ -12,7 +11,6 @@ export type AlgoHandler = (
 
 export type AppContext = {
   db: Database
-  didResolver: DidResolver
   cfg: Config
   // rkey -> handler, built from the feeds declared in filters.json
   algos: Record<string, AlgoHandler>

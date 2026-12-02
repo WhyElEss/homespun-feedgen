@@ -178,7 +178,7 @@ docker image inspect "${IMAGES%%$'\n'*}" \
 
 # Row counts straight from the snapshot, so the file says how fresh it is
 # without anyone having to open the database.
-ACTIVE_ENDPOINT="$(grep -oE '^FEEDGEN_SUBSCRIPTION_ENDPOINT=.*' .env | head -1 | sed 's/^[^=]*=//; s/^"//; s/"$//')"
+ACTIVE_ENDPOINT="$(grep -oE '^FEEDGEN_SUBSCRIPTION_ENDPOINT=.*' .env | head -1 | sed 's/^[^=]*=//; s/^"//; s/"$//' || true)"   # optional, and it has a default
 STATE="$(python3 - "$OUT/db.sqlite" "$ACTIVE_ENDPOINT" <<'PY'
 import datetime, sqlite3, sys
 try:
@@ -220,10 +220,12 @@ $STATE
 ## Restore the whole box
 
 \`\`\`bash
+BUNDLE=/path/to/this/directory
 mkdir -p ~/feedgen && cd ~/feedgen
-tar xzf project.tar.gz
-tar xzf data.tar.gz          # recreates ./data, WITHOUT the database
-cp db.sqlite data/db.sqlite  # <- not optional: the tarball has no db.sqlite
+tar xzf "\$BUNDLE/project.tar.gz"
+tar xzf "\$BUNDLE/data.tar.gz"   # recreates ./data, WITHOUT the database
+rm -f data/db.sqlite-journal data/db.sqlite-wal data/db.sqlite-shm
+cp "\$BUNDLE/db.sqlite" data/db.sqlite   # <- not optional: the tarball has no db.sqlite
 docker compose build && docker compose up -d
 \`\`\`
 
@@ -237,11 +239,17 @@ no further setup.
 
 ## Restore only the database
 
-Stop the service first — do not swap the file under a live writer.
+Stop the service first — do not swap the file under a live writer. And remove
+what the old database left beside it: a \`-journal\` or \`-wal\` belonging to one
+file, found next to another, is replayed into it and corrupts it
+(https://www.sqlite.org/howtocorrupt.html, section 1.4).
 
 \`\`\`bash
+BUNDLE=/path/to/this/directory
+cd ~/feedgen
 docker compose stop $SERVICE
-cp db.sqlite data/db.sqlite
+rm -f data/db.sqlite-journal data/db.sqlite-wal data/db.sqlite-shm
+cp "\$BUNDLE/db.sqlite" data/db.sqlite
 docker compose start $SERVICE
 \`\`\`
 

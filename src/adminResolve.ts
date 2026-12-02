@@ -10,7 +10,7 @@
 // at a deleted post is dropped silently during hydration — no error, no log,
 // the pin simply never appears.
 
-const API = 'https://public.api.bsky.app'
+import { request, PUBLIC_API as API } from './http'
 
 const POST_URL =
   /^https?:\/\/bsky\.app\/profile\/([^/\s]+)\/post\/([A-Za-z0-9._:~-]+)/
@@ -38,8 +38,18 @@ export type ResolvedList = {
   exists: boolean
 }
 
+// A link is typed or pasted by a person, so a stray % in it is a bad link, not
+// an exception with "URI malformed" in it.
+const decode = (part: string): string => {
+  try {
+    return decodeURIComponent(part)
+  } catch {
+    throw new Error(`that link is damaged: "${part}" is not an account name`)
+  }
+}
+
 const resolveHandle = async (handle: string): Promise<string> => {
-  const res = await fetch(
+  const res = await request(
     `${API}/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`,
   )
   if (!res.ok) throw new Error(`no account called "${handle}" (HTTP ${res.status})`)
@@ -64,7 +74,7 @@ export const toAtUri = async (input: string): Promise<string> => {
         'or an at:// URI',
     )
   }
-  const who = decodeURIComponent(asUrl[1])
+  const who = decode(asUrl[1])
   const did = who.startsWith('did:') ? who : await resolveHandle(who)
   return `at://${did}/app.bsky.feed.post/${asUrl[2]}`
 }
@@ -89,7 +99,7 @@ export const toListAtUri = async (input: string): Promise<string> => {
         'or an at:// URI ending in /app.bsky.graph.list/<id>',
     )
   }
-  const who = decodeURIComponent(asUrl[1])
+  const who = decode(asUrl[1])
   const did = who.startsWith('did:') ? who : await resolveHandle(who)
   return `at://${did}/app.bsky.graph.list/${asUrl[2]}`
 }
@@ -97,7 +107,7 @@ export const toListAtUri = async (input: string): Promise<string> => {
 export const resolveListRef = async (input: string): Promise<ResolvedList> => {
   const uri = await toListAtUri(input)
   const did = uri.slice('at://'.length).split('/')[0]
-  const res = await fetch(
+  const res = await request(
     `${API}/xrpc/app.bsky.graph.getList?list=${encodeURIComponent(uri)}&limit=1`,
   )
   // Same stance as a pin: report, do not throw. A list the operator is about to
@@ -120,7 +130,7 @@ export const resolveListRef = async (input: string): Promise<ResolvedList> => {
 export const resolvePostRef = async (input: string): Promise<ResolvedPost> => {
   const uri = await toAtUri(input)
   const did = uri.slice('at://'.length).split('/')[0]
-  const res = await fetch(`${API}/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(uri)}`)
+  const res = await request(`${API}/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(uri)}`)
   if (!res.ok) throw new Error(`could not check the post (HTTP ${res.status})`)
   const { posts } = (await res.json()) as any
   const found = (posts ?? [])[0]

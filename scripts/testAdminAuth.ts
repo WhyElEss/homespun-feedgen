@@ -6,6 +6,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import express from 'express'
 import { createAdminRouter } from '../src/admin'
 import {
@@ -15,8 +16,9 @@ import {
   verifyPassword,
   looksLikeHash,
 } from '../src/adminAuth'
+import { codeFor, generateSecret } from '../src/adminTotp'
 import { collectStatus } from '../src/adminStatus'
-import { loadFiltersOnce } from '../src/filter'
+import { loadFiltersOnce, watchFilters } from '../src/filter'
 import { createDb, migrateToLatest } from '../src/db'
 import { Config } from '../src/config'
 
@@ -73,12 +75,13 @@ const mount = async (router: express.Router) => {
   const base = `http://127.0.0.1:${(server.address() as any).port}/admin`
   const call = async (
     p: string,
-    init: { method?: string; body?: unknown; cookie?: string; origin?: string } = {},
+    init: { method?: string; body?: unknown; cookie?: string; origin?: string; ip?: string } = {},
   ): Promise<Res> => {
     const headers: Record<string, string> = {}
     if (init.body !== undefined) headers['content-type'] = 'application/json'
     if (init.cookie) headers['cookie'] = init.cookie
     if (init.origin) headers['origin'] = init.origin
+    if (init.ip) headers['cf-connecting-ip'] = init.ip
     const r = await fetch(`${base}${p}`, {
       method: init.method ?? (init.body !== undefined ? 'POST' : 'GET'),
       headers,
@@ -467,12 +470,155 @@ const run = async () => {
     check('the box reports which mode it is in', s.service.writable === false)
     check('process uptime is measured, not guessed', s.box.processUptimeSec >= 90)
 
+    // "Routed" is what the process started with. A feed added to the file
+    // since then is configured and is NOT served.
+    watchFilters()
+    const later = JSON.parse(fs.readFileSync(FILTERS, 'utf8'))
+    later.feeds.added = { includePatterns: [{ pattern: 'tea' }] }
+    delete later.feeds.def
+    fs.writeFileSync(FILTERS, JSON.stringify(later))
+    loadFiltersOnce()
+    const s2 = await collectStatus(db, cfg, Date.now(), false)
+    check('a feed added since the start is shown as not served yet',
+      s2.feeds.find((f) => f.key === 'added')?.routed === false)
+    check('...and one taken out of the file as still served',
+      s2.feeds.find((f) => f.key === 'def')?.routed === true)
+
     // The snapshot is served to a browser: it must not carry the password hash
     // or anything else from the environment that was not asked for.
     const dumped = JSON.stringify(s)
     check('the snapshot leaks no secret', !dumped.includes('scrypt$') && !dumped.includes('TUNNEL'))
 
     await db.destroy()
+  }
+
+
+  console.log('\n── guesses sent at the same moment')
+  {
+    // The limiter used to count a failure only AFTER the hash had been worked
+    // out, so every guess that arrived before the first one finished got in
+    // under the limit.
+    const auth = createAdminAuth({ passwordHash: hash, maxFailuresPerIp: 5, maxFailuresGlobal: 20 })
+    const { call, close } = await mount(createAdminRouter({ auth }))
+    const statuses = await Promise.all(
+      Array.from({ length: 15 }, (_, i) =>
+        call('/api/login', { body: { user: 'admin', password: 'guess ' + i }, ip: '203.0.113.7' }),
+      ),
+    ).then((rs) => rs.map((r) => r.status))
+    check('a burst from one address is checked only up to its limit',
+      statuses.filter((s) => s === 401).length === 5, statuses.join(' '))
+    check('...and the rest are refused', statuses.filter((s) => s === 429).length === 10)
+    close()
+  }
+  {
+    const auth = createAdminAuth({ passwordHash: hash, maxFailuresPerIp: 5, maxFailuresGlobal: 8 })
+    const { call, close } = await mount(createAdminRouter({ auth }))
+    const statuses = await Promise.all(
+      Array.from({ length: 16 }, (_, i) =>
+        call('/api/login', { body: { user: 'admin', password: 'guess' }, ip: `198.51.100.${i + 1}` }),
+      ),
+    ).then((rs) => rs.map((r) => r.status))
+    check('a burst from many addresses is checked only up to the global limit',
+      statuses.filter((s) => s === 401).length === 8, statuses.join(' '))
+    close()
+  }
+  {
+    const auth = createAdminAuth({ passwordHash: hash, maxFailuresPerIp: 3 })
+    const { call, close } = await mount(createAdminRouter({ auth }))
+    for (let i = 0; i < 5; i++) {
+      const r = await call('/api/login', { body: { user: 'admin', password: PASSWORD }, ip: '203.0.113.8' })
+      if (r.status !== 200) check(`sign-in ${i + 1} of 5 in a row works`, false, String(r.status))
+    }
+    check('a sign-in that worked does not use up the limit', auth.sessionCount() === 5)
+    close()
+  }
+  {
+    // Hashing is memory-hard on purpose, and this process also ingests.
+    const real = crypto.scrypt
+    let running = 0
+    let peak = 0
+    let calls = 0
+    ;(crypto as any).scrypt = (...a: any[]) => {
+      calls++
+      running++
+      peak = Math.max(peak, running)
+      const cb = a.pop()
+      return (real as any)(...a, (...r: any[]) => { running--; cb(...r) })
+    }
+    const auth = createAdminAuth({ passwordHash: hash, maxFailuresPerIp: 5, maxFailuresGlobal: 20 })
+    const { call, close } = await mount(createAdminRouter({ auth }))
+    await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        call('/api/login', { body: { user: 'admin', password: 'x' }, ip: `198.51.100.${i + 1}` }),
+      ),
+    )
+    check('at most two passwords are hashed at once', peak <= 2, `peak ${peak}`)
+    calls = 0
+    await call('/api/login', { body: { user: 'nobody', password: 'x' }, ip: '203.0.113.9' })
+    check('a wrong username costs a hash like a wrong password does', calls === 1, String(calls))
+    calls = 0
+    await call('/api/login', { body: { user: 'admin' }, ip: '203.0.113.10' })
+    check('...and so does a missing password', calls === 1, String(calls))
+    ;(crypto as any).scrypt = real
+    close()
+  }
+
+  console.log('\n── which address a guess is counted against')
+  {
+    const auth = createAdminAuth({ passwordHash: hash, maxFailuresPerIp: 3, maxFailuresGlobal: 100 })
+    const { call, close } = await mount(createAdminRouter({ auth }))
+    const guess = (ip: string) => call('/api/login', { body: { user: 'admin', password: 'x' }, ip })
+    for (let i = 1; i <= 3; i++) await guess(`2001:db8:1:2::${i}`)
+    check('one /64 is one client', (await guess('2001:db8:1:2:aaaa::9')).status === 429)
+    check('...a different /64 is another', (await guess('2001:db8:1:3::1')).status === 401)
+    for (let i = 1; i <= 3; i++) await guess('203.0.113.20')
+    check('an IPv4 address written as IPv6 is the same client',
+      (await guess('::ffff:203.0.113.20')).status === 429)
+    close()
+  }
+
+  console.log('\n── a stranger cannot lock the operator out')
+  {
+    const auth = createAdminAuth({ passwordHash: hash, maxFailuresPerIp: 3, maxFailuresGlobal: 5 })
+    const { call, close } = await mount(createAdminRouter({ auth }))
+    const HOME = '203.0.113.30'
+    await call('/api/login', { body: { user: 'admin', password: PASSWORD }, ip: HOME })
+    for (let i = 1; i <= 8; i++) {
+      await call('/api/login', { body: { user: 'admin', password: 'x' }, ip: `198.51.100.${i}` })
+    }
+    check('the global limit is reached for an unknown address',
+      (await call('/api/login', { body: { user: 'admin', password: PASSWORD }, ip: '198.51.100.99' })).status === 429)
+    check('...but not for one already signed in',
+      (await call('/api/login', { body: { user: 'admin', password: PASSWORD }, ip: HOME })).status === 200)
+    for (let i = 0; i < 3; i++) {
+      await call('/api/login', { body: { user: 'admin', password: 'x' }, ip: HOME })
+    }
+    check('...which still has its own limit',
+      (await call('/api/login', { body: { user: 'admin', password: PASSWORD }, ip: HOME })).status === 429)
+    close()
+  }
+
+  console.log('\n── a code stays spent across a restart')
+  {
+    const secret = generateSecret()
+    const store = path.join(TMP, 'totp-sessions.json')
+    const opts = {
+      passwordHash: hash,
+      sessionStore: store,
+      totp: () => ({ secret, source: 'file' as const, broken: false }),
+    }
+    const code = codeFor(secret)
+    const first = await mount(createAdminRouter({ auth: createAdminAuth(opts) }))
+    const login = { user: 'admin', password: PASSWORD, totp: code }
+    check('the code works once', (await first.call('/api/login', { body: login })).status === 200)
+    first.close()
+    const second = await mount(createAdminRouter({ auth: createAdminAuth(opts) }))
+    const replay = await second.call('/api/login', { body: login })
+    check('...and not again after the service restarted',
+      replay.status === 401 && String(replay.body.error).includes('already been used'),
+      `${replay.status} ${replay.body.error}`)
+    check('the store holds no secret', !fs.readFileSync(store, 'utf8').includes(secret))
+    second.close()
   }
 
   fs.rmSync(TMP, { recursive: true, force: true })

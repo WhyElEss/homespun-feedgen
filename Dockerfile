@@ -15,13 +15,22 @@ WORKDIR /app
 #     under the old ordering every rebuild would have been a full install from
 #     the registry. This ordering makes the same change a speed-up instead.
 COPY package.json yarn.lock ./
-RUN yarn install
+# Exactly what yarn.lock says, or no image at all.
+RUN yarn install --frozen-lockfile
 
 COPY . .
 
 EXPOSE 3000
 
-ENV NODE_ENV production
+ENV NODE_ENV=production
 
-# Use yarn to start the application
-CMD ["yarn", "start"]
+# uid 1000. What it writes is ./data, which has to belong to that uid on the
+# host — the service says so and stops if it does not.
+USER node
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=90s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:' + (process.env.FEEDGEN_PORT || 3000) + '/xrpc/app.bsky.feed.describeFeedGenerator', { signal: AbortSignal.timeout(8000) }).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+
+# node itself, not yarn: yarn as process 1 does not pass the stop signal on, so
+# every stop waited out Docker's ten seconds and ended in a kill.
+CMD ["node", "-r", "ts-node/register", "src/index.ts"]

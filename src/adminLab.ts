@@ -9,6 +9,7 @@ import {
   getFeedConfig,
   validateFilters,
 } from './filter'
+import { request, PUBLIC_API as API } from './http'
 
 // "What would this edit actually remove?" — answered against the posts this box
 // has already stored, before the edit is saved.
@@ -28,7 +29,6 @@ import {
 //     pattern aimed at an account rather than at words is invisible here — that
 //     is what the moderation list is for.
 
-const API = 'https://public.api.bsky.app'
 const CACHE_TTL_MS = 10 * 60 * 1000
 // A pattern is user input arriving over HTTP, and this process also ingests the
 // firehose. Catastrophic backtracking in the main thread would stall the feed
@@ -76,7 +76,7 @@ const hydrateFeed = async (db: Database, feed: string): Promise<CacheEntry> => {
   for (let i = 0; i < rows.length; i += 25) {
     const batch = rows.slice(i, i + 25)
     const qs = batch.map((r) => 'uris=' + encodeURIComponent(r.uri)).join('&')
-    const res = await fetch(`${API}/xrpc/app.bsky.feed.getPosts?${qs}`)
+    const res = await request(`${API}/xrpc/app.bsky.feed.getPosts?${qs}`)
     if (!res.ok) throw new Error(`getPosts: HTTP ${res.status} (batch at ${i})`)
     const { posts: got } = (await res.json()) as any
     const seen = new Set<string>()
@@ -120,23 +120,29 @@ const probePatterns = (patterns: { pattern: string; flags: string }[], hay: stri
     const src = `
       const { parentPort, workerData } = require('node:worker_threads')
       for (const p of workerData.patterns) {
+        parentPort.postMessage({ at: p.pattern })
         const re = new RegExp(p.pattern, p.flags)
         for (const h of workerData.hay) re.test(h)
       }
-      parentPort.postMessage('ok')
+      parentPort.postMessage({ done: true })
     `
     const worker = new Worker(src, { eval: true, workerData: { patterns, hay } })
+    let running = ''
     const timer = setTimeout(() => {
       worker.terminate()
       reject(
         new Error(
-          'a pattern took longer than 5s over the stored posts and was stopped — ' +
+          `the pattern ${running} took longer than 5s and was stopped — ` +
             'this is what catastrophic backtracking looks like (nested quantifiers ' +
             'like (a+)+ are the usual cause). The config was not changed.',
         ),
       )
     }, PROBE_TIMEOUT_MS)
-    worker.on('message', () => {
+    worker.on('message', (m: { at?: string; done?: boolean }) => {
+      if (m.at !== undefined) {
+        running = m.at.length > 80 ? m.at.slice(0, 80) + '…' : m.at
+        return
+      }
       clearTimeout(timer)
       worker.terminate()
       resolve()
@@ -146,6 +152,34 @@ const probePatterns = (patterns: { pattern: string; flags: string }[], hay: stri
       reject(err)
     })
   })
+
+// Text a runaway pattern chokes on: long runs of one thing and an ending that
+// matches nothing. Longer than a post's 300 characters because alt text is, and
+// the haystack is the two joined.
+const STRESS_TEXTS = ['a', 'A', '1', ' ', '#', '-', '.', 'a ', 'ab', '#a ', 'a-', 'я', '\n'].map(
+  (unit) => unit.repeat(Math.ceil(2000 / unit.length)) + '\u0001',
+)
+
+// Save's own check that no pattern can stall this process. The lab proves the
+// same over stored posts, but nothing makes anyone measure before saving, and
+// the pattern would then meet its first bad post on the thread that ingests.
+// Only what the edit adds or changes is tried: the rest is running already.
+export const proveTerminates = async (candidate: unknown, live: unknown): Promise<void> => {
+  const patternsOf = (cfg: any) => {
+    const out = new Map<string, { pattern: string; flags: string }>()
+    for (const feed of Object.values<any>(cfg?.feeds ?? {})) {
+      for (const p of [...(feed?.includePatterns ?? []), ...(feed?.excludePatterns ?? [])]) {
+        const flags = (p?.flags ?? 'iu').replace(/[gy]/g, '')
+        out.set(`${flags} ${p?.pattern}`, { pattern: String(p?.pattern), flags })
+      }
+    }
+    return out
+  }
+  const known = patternsOf(live)
+  const fresh = [...patternsOf(candidate)].filter(([k]) => !known.has(k)).map(([, p]) => p)
+  const stored = [...cache.values()].flatMap((c) => c.posts.map((p) => p.hay['text|alt_text|link']))
+  await probePatterns(fresh, [...STRESS_TEXTS, ...stored])
+}
 
 export type LabSample = {
   uri: string

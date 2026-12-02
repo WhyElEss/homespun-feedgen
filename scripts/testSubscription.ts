@@ -1,5 +1,7 @@
 import fs from 'node:fs'
+import { WebSocketServer } from 'ws'
 import { createDb, migrateToLatest } from '../src/db'
+import { backoffDelay } from '../src/backoff'
 import { JetstreamSubscription } from '../src/subscription'
 import { loadFiltersOnce } from '../src/filter'
 
@@ -195,6 +197,179 @@ const run = async () => {
 
   poke({ ws: undefined, lastMessageAt: 0 })
   check('with no socket there is nothing to give up on', sub2.checkAlive() === false)
+
+  console.log('\n── an account that is gone')
+  {
+    const acct = (did: string, account: object) =>
+      JSON.stringify({ did, time_us: at('2026-08-03T00:00:00.000Z'), kind: 'account', account: { did, seq: 1, time: '', ...account } })
+    const of = async (did: string) =>
+      (await rows()).filter((r) => r.uri.startsWith(`at://${did}/`)).length
+    for (const did of ['did:plc:gone', 'did:plc:goner', 'did:plc:taken', 'did:plc:away']) {
+      await sub.handleMessage(commit({ did, text: 'coffee', rkey: 'q1' }))
+      await sub.handleMessage(commit({ did, text: 'more coffee', rkey: 'q2' }))
+    }
+    const each = await of('did:plc:gone')
+    await sub.handleMessage(acct('did:plc:gone', { active: false, status: 'deleted' }))
+    check('a deleted account takes its posts with it', each === 4 && (await of('did:plc:gone')) === 0)
+    check('...and nobody whose DID merely starts the same', (await of('did:plc:goner')) === each)
+    await sub.handleMessage(acct('did:plc:taken', { active: false, status: 'takendown' }))
+    check('so does one Bluesky took down', (await of('did:plc:taken')) === 0)
+    await sub.handleMessage(acct('did:plc:away', { active: false, status: 'deactivated' }))
+    check('a deactivated one may come back, and keeps them', (await of('did:plc:away')) === each)
+    await sub.handleMessage(acct('did:plc:goner', { active: true }))
+    check('an account that is merely announced is untouched', (await of('did:plc:goner')) === each)
+  }
+
+  console.log('\n── a write that fails')
+  {
+    const db3 = createDb(':memory:')
+    await migrateToLatest(db3)
+    const s = new JetstreamSubscription(db3, 'wss://example.invalid')
+    const t1 = at('2026-08-02T10:00:00.000Z')
+    const t2 = at('2026-08-02T10:00:01.000Z')
+    await s.handleMessage(commit({ text: 'tea', rkey: 'w0', time: t1 }))
+    const real = db3.insertInto.bind(db3)
+    ;(db3 as any).insertInto = () => { throw new Error('disk I/O error') }
+    let threw = false
+    await s.handleMessage(commit({ text: 'coffee', rkey: 'w1', time: t2 })).catch(() => { threw = true })
+    check('is reported', threw)
+    check('...and does not move the cursor past the post', (s as any).cursor === t1)
+    ;(db3 as any).insertInto = real
+    await s.handleMessage(commit({ text: 'coffee', rkey: 'w1', time: t2 }))
+    check('the replay stores it', (await db3.selectFrom('post').selectAll().execute()).length > 0 && (s as any).cursor === t2)
+  }
+
+  console.log('\n── reconnecting')
+  {
+    const d = Array.from({ length: 12 }, (_, i) => backoffDelay(3000, i, () => 0.5))
+    check('the first retry is as quick as configured', d[0] === 3000, String(d[0]))
+    check('later ones back off', d[1] === 6000 && d[2] === 12000, d.slice(0, 4).join())
+    check('...to a minute and no further', Math.max(...d) === 60_000 && d[11] === 60_000)
+    const spread = [backoffDelay(3000, 2, () => 0), backoffDelay(3000, 2, () => 0.999)]
+    check('...with some spread, so two boxes do not knock together', spread[0] < 12000 && spread[1] > 12000, spread.join())
+  }
+  {
+    // A socket that really drops, and a write that fails while it is up.
+    const db4 = createDb(':memory:')
+    await migrateToLatest(db4)
+    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' })
+    await new Promise((r) => wss.once('listening', r))
+    const cursors: (string | null)[] = []
+    const t1 = at('2026-08-02T11:00:00.000Z')
+    const t2 = at('2026-08-02T11:00:01.000Z')
+    // A real host replays what is after the cursor, rewind included.
+    const events = [
+      { text: 'tea', rkey: 'r0', time: t1 },
+      { text: 'coffee', rkey: 'r1', time: t2 },
+      { text: 'tea', rkey: 'r2', time: t2 + 1000 },
+    ]
+    wss.on('connection', (ws, req) => {
+      cursors.push(new URL(req.url ?? '/', 'http://x').searchParams.get('cursor'))
+      const from = Number(cursors[cursors.length - 1] ?? 0)
+      for (const e of events) if (e.time > from) ws.send(commit(e))
+    })
+    const s = new JetstreamSubscription(db4, `ws://127.0.0.1:${(wss.address() as any).port}`)
+    const real = db4.insertInto.bind(db4)
+    let broken = 1
+    ;(db4 as any).insertInto = (t: any) => {
+      if (t === 'post' && broken-- > 0) throw new Error('disk I/O error')
+      return real(t)
+    }
+    const warn = console.error
+    console.error = () => {}
+    ;(s as any).connect(5)
+    const until = async (f: () => Promise<boolean> | boolean) => {
+      for (let i = 0; i < 200; i++) {
+        if (await f()) return true
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      return false
+    }
+    const stored = await until(async () =>
+      (await db4.selectFrom('post').selectAll().execute()).some((r) => r.uri.endsWith('/r1')))
+    console.error = warn
+    check('a failed write makes it come back for the event', stored && cursors.length >= 2, cursors.join(' '))
+    check('...asking from before it', Number(cursors[1]) > 0 && Number(cursors[1]) < t2, String(cursors[1]))
+    check('...and then carries on', await until(() => (s as any).cursor === t2 + 1000))
+
+    // One event that can never be stored must not hold the feed for ever.
+    const before = cursors.length
+    broken = Infinity
+    console.error = () => {}
+    // Two of them, closer together than the rewind, so that each reconnect
+    // brings both back; the first gives-up must not be forgotten by the second.
+    const poison = [5000, 6000].map((d, i) => ({ text: 'coffee', rkey: `poison${i}`, time: t2 + d }))
+    events.push(...poison)
+    for (const c of wss.clients) for (const e of poison) c.send(commit(e))
+    const passed = await until(() => (s as any).cursor >= t2 + 6000)
+    console.error = warn
+    check('an event that fails every time is skipped in the end', passed, `${cursors.length - before} reconnects`)
+    // But a database that takes nothing is not the event's fault.
+    ;(db4 as any).insertInto = () => { throw new Error('disk full') }
+    console.error = () => {}
+    const held = (s as any).cursor
+    const full = { text: 'coffee', rkey: 'full', time: t2 + 20_000_000 }
+    events.push(full)
+    for (const c of wss.clients) c.send(commit(full))
+    await until(() => cursors.length > before + 12)
+    check('a full disk does not make it skip posts', (s as any).cursor === held)
+    ;(db4 as any).insertInto = real
+    check('...and they are there once it has room', await until(async () =>
+      (await db4.selectFrom('post').selectAll().execute()).some((r) => r.uri.endsWith('/full'))))
+    console.error = warn
+    s.stop()
+    wss.close()
+    for (const c of wss.clients) c.terminate()
+  }
+
+  console.log('\n── starting with no exclude list')
+  {
+    const db5 = createDb(':memory:')
+    await migrateToLatest(db5)
+    const LIST = 'at://did:plc:example/app.bsky.graph.list/fake'
+    const s = new JetstreamSubscription(db5, 'wss://example.invalid')
+    let answer: any = null
+    const realFetch = global.fetch
+    ;(global as any).fetch = async () => {
+      if (!answer) throw new Error('network down')
+      return { ok: true, status: 200, json: async () => answer }
+    }
+    const err = console.error
+    console.error = () => {}
+    await (s as any).refreshExcludedDids()
+    console.error = err
+    check('a list that has never loaded is known to be missing', s.listsMissing().join() === LIST, s.listsMissing().join())
+    await s.handleMessage(commit({ did: 'did:plc:mallory', text: 'coffee spam', rkey: 'l1' }))
+    await s.handleMessage(commit({ did: 'did:plc:alice', text: 'coffee', rkey: 'l2' }))
+    answer = { items: [{ subject: { did: 'did:plc:mallory' } }] }
+    await (s as any).refreshExcludedDids()
+    const left = await db5.selectFrom('post').selectAll().execute()
+    check('what got in meanwhile is taken out when it loads',
+      !left.some((r) => r.feed === 'coffee' && r.uri.includes('mallory')))
+    check('...from that feed only', left.some((r) => r.feed === 'espresso' && r.uri.includes('mallory')))
+    check('...and only the listed accounts', left.some((r) => r.feed === 'coffee' && r.uri.includes('alice')))
+    check('nothing is missing any more', s.listsMissing().length === 0)
+    // Once a list has been read, membership changes are the sweep's business.
+    answer = { items: [{ subject: { did: 'did:plc:alice' } }] }
+    await (s as any).refreshExcludedDids()
+    check('a later change of membership deletes nothing here',
+      (await db5.selectFrom('post').selectAll().execute()).some((r) => r.feed === 'coffee' && r.uri.includes('alice')))
+    global.fetch = realFetch
+  }
+
+  console.log('\n── moving to another Jetstream host')
+  {
+    const db6 = createDb(':memory:')
+    await migrateToLatest(db6)
+    await db6.insertInto('sub_state').values([
+      { service: 'wss://old.example', cursor: 1_700_000_000_000_000 },
+      { service: 'wss://older.example', cursor: 1_600_000_000_000_000 },
+    ]).execute()
+    const s = new JetstreamSubscription(db6, 'wss://new.example')
+    check('the newest cursor is carried over', (await (s as any).loadCursor()) === 1_700_000_000_000_000)
+    await db6.insertInto('sub_state').values({ service: 'wss://new.example', cursor: 5 }).execute()
+    check('...unless the host has its own', (await (s as any).loadCursor()) === 5)
+  }
 
   console.log(`\n${pass === total ? 'All' : `${pass} of`} ${total} checks passed`)
   process.exit(pass === total ? 0 : 1)

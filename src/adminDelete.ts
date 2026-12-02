@@ -4,6 +4,7 @@ import { Database } from './db'
 import { toAtUri } from './adminResolve'
 import { clearLabCache } from './adminLab'
 import { getFeedKeys, getFeedConfig, loadFiltersOnce } from './filter'
+import { request, PUBLIC_API as API } from './http'
 
 // "I don't want this post in this feed" — resolve the link, check it is the
 // right one, delete it.
@@ -24,7 +25,6 @@ import { getFeedKeys, getFeedConfig, loadFiltersOnce } from './filter'
 // removal shows up on the Activity tab rather than being the one kind of
 // removal with no trail.
 
-const API = 'https://public.api.bsky.app'
 
 // Read per request, never captured at module load — the import runs before
 // anything a caller sets. The same trap admin.ts documents for the filters path.
@@ -84,7 +84,7 @@ const describe = async (
   uri: string,
 ): Promise<{ handle: string; text: string; exists: boolean }> => {
   try {
-    const res = await fetch(
+    const res = await request(
       `${API}/xrpc/app.bsky.feed.getPosts?uris=${encodeURIComponent(uri)}`,
     )
     if (!res.ok) return { handle: '', text: '', exists: false }

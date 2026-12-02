@@ -1,5 +1,6 @@
 import dotenv from 'dotenv'
 import fs from 'node:fs'
+import path from 'node:path'
 import Database from 'better-sqlite3'
 import {
   loadFiltersOnce,
@@ -8,6 +9,7 @@ import {
   MatchablePost,
   FeedConfig,
 } from '../src/filter'
+import { request, fetchListMembers, PUBLIC_API as API } from '../src/http'
 
 // Removes stored posts from a feed's table. The service only ever *adds* rows,
 // and neither a filter change nor a moderation-list addition removes what is
@@ -25,6 +27,7 @@ import {
 //
 //   --feed <rkey>   limit to one feed (default: every feed in filters.json)
 //   --apply         actually delete; otherwise just print what would go
+//   --max <n>       delete nothing if there turn out to be more than n
 //
 // Modes:
 //   --author    every post by that account
@@ -36,7 +39,6 @@ import {
 //   --blocked   every post whose author is on the feed's moderation list; the
 //               list is applied at index time only, so earlier posts linger
 
-const API = 'https://public.api.bsky.app'
 const DB_PATH = process.env.FEEDGEN_SQLITE_LOCATION ?? '/data/db.sqlite'
 
 type Row = { uri: string; indexedAt: string; feed: string }
@@ -58,7 +60,7 @@ const all = (name: string): string[] => {
 const resolveDid = async (who: string): Promise<string> => {
   if (who.startsWith('did:')) return who
   const handle = who.replace(/^@/, '')
-  const res = await fetch(
+  const res = await request(
     `${API}/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`,
   )
   if (!res.ok) throw new Error(`resolveHandle ${handle}: HTTP ${res.status}`)
@@ -73,21 +75,6 @@ const toAtUri = async (input: string): Promise<string> => {
   return `at://${did}/app.bsky.feed.post/${m[2]}`
 }
 
-const listDids = async (uri: string): Promise<Set<string>> => {
-  const dids = new Set<string>()
-  let cursor: string | undefined
-  do {
-    const qs = new URLSearchParams({ list: uri, limit: '100' })
-    if (cursor) qs.set('cursor', cursor)
-    const res = await fetch(`${API}/xrpc/app.bsky.graph.getList?${qs}`)
-    if (!res.ok) throw new Error(`getList: HTTP ${res.status}`)
-    const d = (await res.json()) as { cursor?: string; items: { subject: { did: string } }[] }
-    d.items.forEach((i) => dids.add(i.subject.did))
-    cursor = d.cursor
-  } while (cursor)
-  return dids
-}
-
 // Hydrates rows from the AppView 25 at a time. Rows the AppView will not return
 // (post deleted upstream) are reported, never silently dropped.
 const hydrate = async (
@@ -99,7 +86,7 @@ const hydrate = async (
   for (let i = 0; i < rows.length; i += 25) {
     const batch = rows.slice(i, i + 25)
     const qs = batch.map((r) => 'uris=' + encodeURIComponent(r.uri)).join('&')
-    const res = await fetch(`${API}/xrpc/app.bsky.feed.getPosts?${qs}`)
+    const res = await request(`${API}/xrpc/app.bsky.feed.getPosts?${qs}`)
     if (!res.ok) throw new Error(`getPosts: HTTP ${res.status} (batch at ${i})`)
     const { posts } = (await res.json()) as any
     const seen = new Set<string>()
@@ -119,12 +106,14 @@ const run = async () => {
   if (modes.length !== 1) {
     console.error(
       'usage: purgePosts.ts (--author <handle|did> | --uri <url> ... | --rejected [--reason <s>] | --blocked)\n' +
-        '                    [--feed <rkey>] [--apply] [--json]',
+        '                    [--feed <rkey>] [--apply] [--max <n>] [--json]',
     )
     process.exit(2)
   }
   const mode = modes[0]
   const apply = has('apply')
+  const max = has('max') ? Number(arg('max')) : Infinity
+  if (!(max >= 0)) throw new Error(`--max needs a number, got: ${arg('max')}`)
 
   const configs = loadFiltersOnce()
   const only = arg('feed')
@@ -174,7 +163,7 @@ const run = async () => {
         notes.push(`${cfg.key}: no excludeListUri configured — skipped`)
         continue
       }
-      const blocked = await listDids(cfg.excludeListUri)
+      const blocked = await fetchListMembers(cfg.excludeListUri)
       const picked = rows.filter((r) => blocked.has(r.uri.slice('at://'.length).split('/')[0]))
       if (!picked.length) continue
       await hydrate(picked, (row, p) =>
@@ -227,6 +216,7 @@ const run = async () => {
         stored,
         count: doomed.length,
         applied,
+        refused: doomed.length > max,
         dump,
         rows: doomed.map((d) => ({
           feed: d.feed,
@@ -265,12 +255,37 @@ const run = async () => {
     return
   }
 
-  // Second precision on purpose: two purges a minute apart — say --rejected
-  // then --blocked — must not overwrite each other's dump and database backup.
-  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
-  const dir = DB_PATH.replace(/\/[^/]+$/, '')
-  fs.copyFileSync(DB_PATH, `${dir}/db-backup-purge-${stamp}.sqlite`)
-  fs.writeFileSync(`${dir}/purged-${stamp}.json`, JSON.stringify(doomed, null, 2))
+  if (doomed.length > max) {
+    if (jsonOut) emitJson(false, null)
+    else console.log(`\nnothing deleted — ${doomed.length} is over --max ${max}`)
+    return
+  }
+
+  // The name is a clock the Activity tab reads, to the second, so a sweep that
+  // finds its second taken waits for the next one rather than write over the
+  // other one's undo. 'wx' makes the claim and the check one step.
+  const dir = path.dirname(DB_PATH)
+  let stamp = ''
+  for (;;) {
+    stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+    try {
+      fs.writeFileSync(`${dir}/purged-${stamp}.json`, JSON.stringify(doomed, null, 2), { flag: 'wx' })
+      break
+    } catch (err: any) {
+      if (err?.code !== 'EEXIST') throw err
+      await new Promise((r) => setTimeout(r, 250))
+    }
+  }
+  // SQLite's own backup, not a file copy: the service is writing to this
+  // database, and a copy taken mid-write can be torn or missing what is still
+  // in the journal — https://www.sqlite.org/howtocorrupt.html, section 1.2.
+  try {
+    await db.backup(`${dir}/db-backup-purge-${stamp}.sqlite`)
+  } catch (err) {
+    // No undo, no delete — and no dump saying there was one.
+    fs.rmSync(`${dir}/purged-${stamp}.json`, { force: true })
+    throw err
+  }
 
   const del = db.prepare('delete from post where feed = ? and uri = ?')
   db.transaction((l: Doomed[]) => l.forEach((d) => del.run(d.feed, d.uri)))(doomed)

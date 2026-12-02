@@ -225,6 +225,39 @@ const compileModerationLabels = (
   return [...new Set(value)]
 }
 
+// A misspelt key used to be accepted and ignored, which for "excludePattern"
+// means a feed with no excludes and nothing anywhere saying so. A key starting
+// with _ is a note to whoever reads the file.
+const FEED_KEYS = new Set([
+  'displayName', 'includePatterns', 'excludePatterns', 'includeDids', 'excludeListUri',
+  'pinnedPost', 'gifPosts', 'mediaPosts', 'quotePosts', 'selfLabeledPosts', 'bridgedPosts',
+  'moderationLabels', 'retention',
+])
+const PATTERN_KEYS = new Set(['pattern', 'flags', 'comment', 'target'])
+const RETENTION_KEYS = new Set(['type', 'value'])
+
+const unknownKeys = (raw: any): string[] => {
+  const out: string[] = []
+  const scan = (value: any, allowed: Set<string>, where: string) => {
+    if (!value || typeof value !== 'object') return
+    for (const k of Object.keys(value)) {
+      if (!allowed.has(k) && !k.startsWith('_')) out.push(`${where}.${k}`)
+    }
+  }
+  const scanFeed = (feed: any, where: string) => {
+    scan(feed, FEED_KEYS, where)
+    scan(feed?.retention, RETENTION_KEYS, `${where}.retention`)
+    for (const list of ['includePatterns', 'excludePatterns']) {
+      if (!Array.isArray(feed?.[list])) continue
+      feed[list].forEach((p: any, i: number) => scan(p, PATTERN_KEYS, `${where}.${list}[${i}]`))
+    }
+  }
+  if (!raw?.feeds) return out // the legacy single-feed shape
+  scan(raw, new Set(['feeds']), 'filters.json')
+  for (const [key, feed] of Object.entries(raw.feeds)) scanFeed(feed, `feeds["${key}"]`)
+  return out
+}
+
 const compileFeed = (key: string, raw: RawFeed): FeedConfig => {
   const where = `feeds["${key}"]`
   const includeRaw = raw.includePatterns ?? []
@@ -327,8 +360,18 @@ const compile = (raw: RawFilters): Map<string, FeedConfig> => {
 // and watch the log. Anything editing the config from outside (an admin UI, a
 // pre-commit check) wants to ask first. Throws the same path-qualified errors,
 // e.g. `feeds["abc"].includePatterns[2]: invalid regex`.
-export const validateFilters = (raw: unknown): Map<string, FeedConfig> =>
-  compile(raw as RawFilters)
+//
+// Stricter than loading in one way: a key nothing reads is an error here and
+// only a warning there, so an edit cannot add one and an upgrade cannot stop a
+// service over one it has been ignoring for years.
+export const validateFilters = (raw: unknown): Map<string, FeedConfig> => {
+  const compiled = compile(raw as RawFilters)
+  const unknown = unknownKeys(raw)
+  if (unknown.length) {
+    throw new Error(`${unknown[0]}: there is no such setting — is it misspelt?`)
+  }
+  return compiled
+}
 
 // Persist a config safely. Two properties matter to anything that writes this
 // file from outside:
@@ -349,6 +392,9 @@ export const writeFilters = (raw: unknown, path: string = FILTERS_PATH): void =>
 export const loadFilters = (): void => {
   const raw = JSON.parse(fs.readFileSync(FILTERS_PATH, 'utf8')) as RawFilters
   const compiled = compile(raw)
+  for (const where of unknownKeys(raw)) {
+    console.warn(`filters: ${where} is not a setting — it does nothing`)
+  }
 
   if (registeredKeys) {
     for (const key of compiled.keys()) {
@@ -407,6 +453,10 @@ export const loadFiltersOnce = (): Map<string, FeedConfig> => {
 }
 
 export const getFeedKeys = (): string[] => [...(current?.keys() ?? [])]
+
+// What this process actually serves: the feeds it started with. Scripts that
+// never routed anything get the configured ones.
+export const getRoutedKeys = (): string[] => [...(registeredKeys ?? current?.keys() ?? [])]
 
 export const getFeedConfig = (key: string): FeedConfig | undefined =>
   current?.get(key)

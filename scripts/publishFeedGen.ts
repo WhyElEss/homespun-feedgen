@@ -1,8 +1,8 @@
 import dotenv from 'dotenv'
 import inquirer from 'inquirer'
-import { AtpAgent, BlobRef, AppBskyFeedDefs } from '@atproto/api'
+import { BlobRef, AppBskyFeedDefs } from '@atproto/api'
 import fs from 'fs/promises'
-import { ids } from '../src/lexicon/lexicons'
+import { findFeedRecord, newAgent, putFeedRecord } from '../src/adminPds'
 
 const run = async () => {
   dotenv.config()
@@ -28,7 +28,7 @@ const run = async () => {
         type: 'input',
         name: 'service',
         message: 'Optionally, enter a custom PDS service to sign in with:',
-        default: 'https://bsky.social',
+        default: process.env.PDS_URL || 'https://bsky.social',
         required: false,
       },
       {
@@ -68,9 +68,28 @@ const run = async () => {
   const feedGenDid =
     process.env.FEEDGEN_SERVICE_DID ?? `did:web:${process.env.FEEDGEN_HOSTNAME}`
 
-  // only update this if in a test environment
-  const agent = new AtpAgent({ service: service ? service : 'https://bsky.social' })
-  await agent.login({ identifier: handle, password})
+  const agent = newAgent(service || undefined)
+  await agent.login({ identifier: handle, password })
+  const did = agent.session?.did
+  if (!did) throw new Error('signed in, but the server did not say as whom')
+
+  // A record is a live feed, with its likes hanging off its URI. Writing to a
+  // key that is taken replaces it, so that is asked, never assumed.
+  const existing = await findFeedRecord(did, recordName, agent)
+  if (existing) {
+    const { replace } = await inquirer.prompt([
+      {
+        type: 'confirm',
+        name: 'replace',
+        message: `A feed is already published as "${recordName}" (${existing.value?.displayName}). Replace it?`,
+        default: false,
+      },
+    ])
+    if (!replace) {
+      console.log('Nothing was written.')
+      return
+    }
+  }
 
   let avatarRef: BlobRef | undefined
   if (avatar) {
@@ -83,27 +102,31 @@ const run = async () => {
       throw new Error('expected png or jpeg')
     }
     const img = await fs.readFile(avatar)
-    const blobRes = await agent.api.com.atproto.repo.uploadBlob(img, {
+    const blobRes = await agent.com.atproto.repo.uploadBlob(img, {
       encoding,
     })
     avatarRef = blobRes.data.blob
   }
 
-  await agent.api.com.atproto.repo.putRecord({
-    repo: agent.session?.did ?? '',
-    collection: ids.AppBskyFeedGenerator,
-    rkey: recordName,
-    record: {
+  await putFeedRecord(
+    agent,
+    did,
+    recordName,
+    {
       did: feedGenDid,
       displayName: displayName,
       description: description,
-      avatar: avatarRef,
-      createdAt: new Date().toISOString(),
+      avatar: avatarRef ?? existing?.value?.avatar,
+      createdAt: existing?.value?.createdAt ?? new Date().toISOString(),
       contentMode: videoOnly ? AppBskyFeedDefs.CONTENTMODEVIDEO : AppBskyFeedDefs.CONTENTMODEUNSPECIFIED,
     },
-  })
+    existing ? existing.cid : null,
+  )
 
   console.log('All done 🎉')
 }
 
-run()
+run().catch((err) => {
+  console.error(err)
+  process.exit(1)
+})

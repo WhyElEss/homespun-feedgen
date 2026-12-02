@@ -2,7 +2,6 @@ import http from 'http'
 import events from 'events'
 import path from 'path'
 import express from 'express'
-import { DidResolver, MemoryCache } from '@atproto/identity'
 import { createServer } from './lexicon'
 import feedGeneration from './methods/feed-generation'
 import describeGenerator from './methods/describe-generator'
@@ -154,12 +153,6 @@ export class FeedGenerator {
 
     const firehose = new JetstreamSubscription(db, cfg.subscriptionEndpoint)
 
-    const didCache = new MemoryCache()
-    const didResolver = new DidResolver({
-      plcUrl: 'https://plc.directory',
-      didCache,
-    })
-
     const server = createServer({
       validateResponse: true,
       payload: {
@@ -170,7 +163,6 @@ export class FeedGenerator {
     })
     const ctx: AppContext = {
       db,
-      didResolver,
       cfg,
       algos,
     }
@@ -186,7 +178,12 @@ export class FeedGenerator {
 
   async start(): Promise<http.Server> {
     await migrateToLatest(this.db)
-    this.firehose.run(this.cfg.subscriptionReconnectDelay)
+    // Anything that stops ingest from starting at all ends the process: a
+    // container restarts, a service that serves and never ingests just ages.
+    this.firehose.run(this.cfg.subscriptionReconnectDelay).catch((err) => {
+      console.error('jetstream: could not start', err)
+      process.exit(1)
+    })
     // Moderator labels for the feeds that hide them. Its own connection, its
     // own cursor: a stalled labeler must never hold up the posts themselves.
     this.labels.run(this.cfg.subscriptionReconnectDelay).catch((err) =>
@@ -198,6 +195,20 @@ export class FeedGenerator {
     // through the tunnel — see src/admin.ts.
     this.adminServer = await startAdminServer()
     return this.server
+  }
+
+  // What a restart should lose: nothing. The cursor is otherwise up to ten
+  // seconds old, and a post arriving mid-write could be cut off.
+  async stop(): Promise<void> {
+    this.firehose.stop()
+    this.labels.stop()
+    for (const s of [this.server, this.adminServer]) {
+      s?.close()
+      s?.closeAllConnections()
+    }
+    await this.firehose.saveCursor()
+    await this.labels.saveCursor()
+    await this.db.destroy()
   }
 }
 

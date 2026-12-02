@@ -35,6 +35,34 @@ export const pruneFeed = async (
   `.execute(db)
 }
 
+// A feed taken out of the config leaves its rows behind, and nothing else will
+// ever remove them. Not at once, though: a feed can go missing from the file by
+// mistake, and three days is long enough to notice.
+const ORPHAN_GRACE_MS = 72 * 3600 * 1000
+const orphanedSince = new Map<string, number>()
+
+export const pruneOrphans = async (
+  db: Database,
+  configured: Set<string>,
+  now: number = Date.now(),
+): Promise<void> => {
+  // No feeds at all is a config that has not loaded, not four removed feeds.
+  if (configured.size === 0) return
+  const rows = await db.selectFrom('post').select('feed').distinct().execute()
+  for (const { feed } of rows) {
+    if (configured.has(feed)) {
+      orphanedSince.delete(feed)
+      continue
+    }
+    const since = orphanedSince.get(feed) ?? now
+    orphanedSince.set(feed, since)
+    if (now - since < ORPHAN_GRACE_MS) continue
+    await db.deleteFrom('post').where('feed', '=', feed).execute()
+    orphanedSince.delete(feed)
+    console.log(`gc: removed the posts of feed "${feed}", which has not been in the config for three days`)
+  }
+}
+
 // How often the ingest runs the sweep. Declared here, next to the work it
 // describes, so the status page and the scheduler cannot disagree about it.
 export const GC_INTERVAL_MS = 60 * 60 * 1000
@@ -62,6 +90,12 @@ export const pruneFeeds = async (db: Database): Promise<void> => {
       failures++
       console.error(`gc: feed ${feed} failed`, err)
     }
+  }
+  try {
+    await pruneOrphans(db, new Set(getRetentions().keys()))
+  } catch (err) {
+    failures++
+    console.error('gc: feeds no longer configured: failed', err)
   }
   lastRunAt = Date.now()
   lastFailures = failures

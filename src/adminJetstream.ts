@@ -13,11 +13,12 @@ import WebSocket from 'ws'
 // container, and a container does not restart itself. The UI hands over the
 // exact line and command instead of pretending otherwise.
 
+// The ones https://bsky.network/docs/jetstream lists.
 export const KNOWN_INSTANCES = [
-  'wss://jetstream1.us-east.bsky.network',
+  'wss://jetstream.us-east.bsky.network',
+  'wss://jetstream.us-west.bsky.network',
   'wss://jetstream2.us-east.bsky.network',
   'wss://jetstream1.us-west.bsky.network',
-  'wss://jetstream2.us-west.bsky.network',
 ]
 
 // Enough samples for a median to mean something, few enough that a healthy
