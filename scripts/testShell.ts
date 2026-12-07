@@ -44,6 +44,9 @@ case "$*" in
     f="$FAKE/out-$mode-$feed-$step"
     [ -f "$FAKE/slow" ] && sleep 2
     if [ -f "$f" ]; then cat "$f"; else echo '{"count":0,"stored":100}'; fi ;;
+  *newest-cursor*)
+    [ -f "$FAKE/docker-down" ] && exit 1
+    cat "$FAKE/cursor" 2>/dev/null ;;
   *"exec -T feedgen node -e"*) python3 -c "import sqlite3;sqlite3.connect('data/_bk.sqlite').execute('create table post(feed,indexedAt)').connection.commit()" ;;
   *"exec -T feedgen node scripts/applyDeletes.js"*)
     [ -f "$FAKE/docker-down" ] && exit 1
@@ -478,6 +481,81 @@ const testWatch = () => {
   check('no address to watch is an error', watch({ WATCH_URL: '' }).status !== 0)
 }
 
+const testIngest = () => {
+  const ingest = (extra: Record<string, string> = {}) => {
+    fs.copyFileSync(path.join(SCRIPTS, 'watch-ingest.sh'), path.join(CRON, 'watch-ingest.sh'))
+    return sh(path.join(CRON, 'watch-ingest.sh'), { env: { WATCH_INGEST_NAME: 'box1', ...extra } })
+  }
+  // The cursor is microseconds of event time; the age is what is tested.
+  const seen = (secondsAgo: number) => fake('cursor', `${(Math.floor(Date.now() / 1000) - secondsAgo) * 1000000}\n`)
+  const age = (seconds: number) => {
+    const f = path.join(CRON, 'watch-ingest.state')
+    fs.writeFileSync(f, read(f).replace(/\d{9,}/g, (t) => String(Number(t) - seconds)))
+  }
+
+  console.log('\n── watching the ingest cursor')
+  wipe()
+  seen(2)
+  check('a moving cursor says nothing', ingest().status === 0 && ntfy().length === 0)
+  check('...and is read from the project next to cron-tasks',
+    lines(path.join(FAKE, 'docker.log')).some((l) => l.includes('compose exec -T feedgen node -e')))
+  seen(3600)
+  check('one stale reading says nothing', ingest().status !== 0 && ntfy().length === 0)
+  ingest()
+  check('two in a row do, naming the box and the age',
+    ntfy().length === 1 && /box1 has STOPPED/.test(ntfy()[0]) && /60 min old/.test(ntfy()[0]), ntfy().join(';'))
+  ingest()
+  check('...once', ntfy().length === 1)
+  age(7 * 3600)
+  ingest()
+  check('...and again after six hours', ntfy().length === 2)
+  seen(1)
+  ingest()
+  check('moving again is said', ntfy().length === 3 && /box1 is moving again/.test(ntfy()[2]), ntfy().join(';'))
+  ingest()
+  check('...once', ntfy().length === 3)
+
+  wipe()
+  seen(2)
+  ingest()
+  seen(300)
+  ingest(); ingest()
+  check('a restart still catching up, under the limit, is not an alarm', ntfy().length === 0)
+  seen(700)
+  ingest(); ingest()
+  check('the limit is ten minutes', ntfy().length === 1, ntfy().join(';'))
+  wipe()
+  seen(120)
+  ingest({ WATCH_INGEST_MAX_AGE: '60' }); ingest({ WATCH_INGEST_MAX_AGE: '60' })
+  check('...unless another is named', ntfy().length === 1)
+
+  wipe()
+  fake('docker-down')
+  ingest(); ingest()
+  check('a service that cannot be asked is reported too',
+    ntfy().length === 1 && /could not read the cursor/.test(ntfy()[0]), ntfy().join(';'))
+  unfake('docker-down')
+  fake('cursor', 'Error: something\n')
+  ingest()
+  check('...and so is an answer that is not a number', ntfy().length === 1 && read(path.join(CRON, 'watch-ingest.state')).startsWith('3 '))
+
+  wipe()
+  seen(3600)
+  fake('ntfy-down')
+  ingest(); ingest()
+  unfake('ntfy-down')
+  ingest()
+  check('a message that did not go out is sent the next time', ntfy().length === 1, ntfy().join(';'))
+  wipe()
+  seen(3600)
+  ingest({ NTFY_URL: 'https://n.example' }); ingest({ NTFY_URL: 'https://n.example' })
+  check('another server can be used', ntfy()[0]?.includes('https://n.example/topic'), ntfy().join(';'))
+  wipe()
+  seen(3600)
+  ingest({ WATCH_INGEST_PROJECT: path.join(ROOT, 'nowhere') }); ingest({ WATCH_INGEST_PROJECT: path.join(ROOT, 'nowhere') })
+  check('no project to read is reported, not silent', /could not read/.test(ntfy()[0] ?? ''), ntfy().join(';'))
+}
+
 const testBackup = () => {
   console.log('\n── backups')
   wipe()
@@ -541,6 +619,7 @@ const main = async () => {
   testAutoPurgeNotices()
   testSync()
   testWatch()
+  testIngest()
   testBackup()
 }
 
