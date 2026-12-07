@@ -23,6 +23,8 @@
 
 # A bare name matches at the top only; **/ is what reaches every depth.
 **/node_modules
+# Built inside the image; a stale copy from the host must not ride along.
+dist
 .git
 .gitignore
 

@@ -35,6 +35,10 @@ check('the service is process 1, so a stop reaches it', /^CMD \["node"/m.test(do
 check('does not run as root', /^USER node$/m.test(docker))
 check('says whether it is healthy', /^HEALTHCHECK /m.test(docker))
 check('sets variables the current way', !/^ENV \w+ [^=]/m.test(docker))
+const froms = [...docker.matchAll(/^FROM node:(\d+)(\S*)/gm)]
+check('builds and runs on the same Node', froms.length === 2 && froms[0][1] === froms[1][1], froms.map((m) => m[0]).join(', '))
+check('...and what ships is the slim image, without the compilers', froms[froms.length - 1]?.[2] === '-slim')
+check('the service runs compiled, not through ts-node', /^CMD \["node", "dist\/index\.js"\]/m.test(docker) && /^RUN yarn -s build$/m.test(docker))
 // The health check is a program: run it against an answer and against silence.
 const health = docker.match(/CMD \["node", "-e", "(.*)"\]/)?.[1]
 const runHealth = (port: number) =>

@@ -36,6 +36,8 @@ docker compose logs -f feedgen
 
 Which feeds exist is decided by `data/filters.json`, not by the environment: every key under `feeds` is one feed, and the key is the record key you publish it under.
 
+The image is built in two stages: dependencies are installed and the TypeScript compiled in the full `node` image, and what ships is `node:*-slim` with the result — about 360 MB instead of 1.3–1.6 GB, with no compiler, yarn cache or build headers inside. The service runs the compiled `dist/index.js` (measured under load: about 240 MiB resident, against about 560 under ts-node); the tools (`yarn purgePosts`, `yarn whyNot`, …) still run through ts-node, so yarn and the dev dependencies stay in the image. The test suites run in either stage, except `test:shell` and `test:adminpds`, whose harnesses use python3 — run those in the build stage (`docker build --target build -t feedgen:build .`), and `test:config`, which reads files the image deliberately leaves out: mount `Dockerfile`, `.dockerignore`, `docker-compose.yml` and `.env.example` into `/app` read-only.
+
 ### Expose it
 
 What the protocol needs is one thing: **a stable public HTTPS address with a valid certificate**, which Bluesky's AppView can call `getFeedSkeleton` on. Nothing here has to be reachable from your LAN, and nothing needs a public IP or a forwarded port.
@@ -267,6 +269,8 @@ docker compose run --rm feedgen yarn purgePosts --author @someone.bsky.social
 docker compose run --rm feedgen yarn purgePosts --uri "https://bsky.app/profile/<handle>/post/<rkey>"
 
 # feed serves stale posts? measure Jetstream instance lag, switch instance in .env
+# (it connects WITHOUT a cursor: a host that serves live posts but has stopped
+#  replaying from yours still looks healthy here — watch-ingest.sh catches that)
 docker compose run --rm feedgen node scripts/probeJetstream.js
 
 # feed stopped filling with the service still running? prove the reconnect works
