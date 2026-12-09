@@ -157,7 +157,7 @@ const run = async () => {
   {
     // The store lives under FEEDGEN_DATA_DIR, so a scratch dir keeps this out
     // of the real one.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-totp-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-totp-'))
     process.env.FEEDGEN_DATA_DIR = dir
     delete process.env.FEEDGEN_ADMIN_TOTP_SECRET
 

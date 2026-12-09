@@ -41,7 +41,7 @@ FROM node:26-slim
 
 WORKDIR /app
 
-# The tools (purgePosts, whyNot, …) are run as `docker compose run feedgen yarn
+# The tools (purgePosts, whyNot, …) are run as `docker compose run bsky-feedgen yarn
 # <name>`, through ts-node, so yarn and the dev dependencies stay. The service
 # itself needs neither.
 RUN npm install -g yarn@1.22.22 && npm cache clean --force

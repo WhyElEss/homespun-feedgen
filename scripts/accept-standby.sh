@@ -10,7 +10,7 @@
 #   deletes   delete the posts listed on stdin, "<feed>\t<at-uri>" a line
 set -euo pipefail
 
-PROJECT="${FEEDGEN_PROJECT:-$HOME/feedgen}"
+PROJECT="${FEEDGEN_PROJECT:-$HOME/bsky-feedgen}"
 cd "$PROJECT"
 
 TMP=$(mktemp data/.incoming.XXXXXX)
@@ -53,7 +53,7 @@ sys.exit(0 if isinstance(d, dict) and isinstance(d.get('feeds'), dict) and d['fe
       echo "rejected: a line is not a feed and a post" >&2
       exit 1
     fi
-    docker compose exec -T "${FEEDGEN_SERVICE:-feedgen}" node scripts/applyDeletes.js < "$TMP"
+    docker compose exec -T "${FEEDGEN_SERVICE:-bsky-feedgen}" node scripts/applyDeletes.js < "$TMP"
     ;;
 
   *)

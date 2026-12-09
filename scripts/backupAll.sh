@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full backup of a running feedgen: database, project (including .env), the
+# Full backup of a running bsky-feedgen: database, project (including .env), the
 # data directory, every published feed record, the service DID's PLC document
 # and the resolved docker state.
 #
@@ -11,7 +11,7 @@
 #   bash scripts/backupAll.sh [output-parent-dir]
 #
 #   FEEDGEN_SERVICE   compose service name (default: first service in the
-#                     compose file, which is the feedgen in the shipped layout)
+#                     compose file, which is the bsky-feedgen service in the shipped layout)
 #   output-parent-dir default: ~/backups
 #
 # CONTAINS SECRETS: .env and the resolved compose config carry your tunnel
@@ -21,7 +21,7 @@ set -euo pipefail
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT"
 
-# Default to the first service in the compose file — that is the feedgen itself
+# Default to the first service in the compose file — that is the bsky-feedgen service itself
 # in every layout shipped here; override when yours is ordered differently.
 #
 # Read the list once into a variable instead of piping it. Under `pipefail`, a
@@ -75,7 +75,7 @@ run_priv() {
 }
 
 STAMP="$(date -u +%Y-%m-%dT%H%M%SZ)"
-OUT="${1:-$HOME/backups}/feedgen-$STAMP"
+OUT="${1:-$HOME/backups}/bsky-feedgen-$STAMP"
 mkdir -p "$OUT/records" "$OUT/docker"
 
 # A failed run must not leave behind something that LOOKS like a bundle. The
@@ -202,7 +202,7 @@ PY
 )"
 
 cat > "$OUT/RESTORE.md" <<EOF
-# feedgen backup — $STAMP
+# bsky-feedgen backup — $STAMP
 
 Taken from \`$PROJECT\` while the service was running.
 
@@ -221,7 +221,7 @@ $STATE
 
 \`\`\`bash
 BUNDLE=/path/to/this/directory
-mkdir -p ~/feedgen && cd ~/feedgen
+mkdir -p ~/bsky-feedgen && cd ~/bsky-feedgen
 tar xzf "\$BUNDLE/project.tar.gz"
 tar xzf "\$BUNDLE/data.tar.gz"   # recreates ./data, WITHOUT the database
 rm -f data/db.sqlite-journal data/db.sqlite-wal data/db.sqlite-shm
@@ -246,7 +246,7 @@ file, found next to another, is replayed into it and corrupts it
 
 \`\`\`bash
 BUNDLE=/path/to/this/directory
-cd ~/feedgen
+cd ~/bsky-feedgen
 docker compose stop $SERVICE
 rm -f data/db.sqlite-journal data/db.sqlite-wal data/db.sqlite-shm
 cp "\$BUNDLE/db.sqlite" data/db.sqlite

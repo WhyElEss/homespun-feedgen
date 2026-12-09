@@ -117,7 +117,7 @@ const run = async () => {
   await new Promise((r) => pds.once('listening', r))
   const url = `http://127.0.0.1:${(pds.address() as any).port}`
   process.env.PDS_URL = url
-  const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-pds-'))
+  const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-pds-'))
   process.env.FEEDGEN_DATA_DIR = DATA
   PUT_RETRY.baseMs = 1
   const agent = new AtpAgent({ service: url })

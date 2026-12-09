@@ -14,7 +14,7 @@ const check = (name: string, cond: boolean, detail = '') => {
   console.log(`  ${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? `  [${detail.replace(/\n/g, ' | ')}]` : ''}`)
 }
 
-const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-whynot-'))
+const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-whynot-'))
 const DB = path.join(DIR, 'elsewhere.sqlite')
 const FILTERS = path.join(DIR, 'filters.json')
 const STUB = path.join(DIR, 'stub.js')

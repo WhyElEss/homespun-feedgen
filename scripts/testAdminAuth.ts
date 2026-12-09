@@ -22,7 +22,7 @@ import { loadFiltersOnce, watchFilters } from '../src/filter'
 import { createDb, migrateToLatest } from '../src/db'
 import { Config } from '../src/config'
 
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-adminauth-'))
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-adminauth-'))
 const DB = path.join(TMP, 'db.sqlite')
 const PASSWORD = 'correct horse battery staple'
 

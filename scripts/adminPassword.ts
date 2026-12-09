@@ -71,7 +71,7 @@ const run = async () => {
   stdout.write('This cannot write .env: it runs inside the container, and .env is not\n')
   stdout.write('mounted into it. Copy the two lines below into .env ON THE HOST by hand,\n')
   stdout.write('using an editor rather than a shell redirect, so the hash stays out of\n')
-  stdout.write('your shell history. Then: docker compose up -d feedgen\n\n')
+  stdout.write('your shell history. Then: docker compose up -d bsky-feedgen\n\n')
   stdout.write(`FEEDGEN_ADMIN_UI="on"\n`)
   stdout.write(`FEEDGEN_ADMIN_PASSWORD_HASH="${hash}"\n\n`)
   stdout.write('Leave both UNSET on a standby box, or it publishes its own login page.\n')

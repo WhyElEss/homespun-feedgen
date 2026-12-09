@@ -17,7 +17,7 @@ import { loadFiltersOnce } from '../src/filter'
 //      open at both ends, exactly as a half-open one does, and the reconnect
 //      must happen anyway.
 //
-//   docker compose run --rm feedgen yarn probeWatchdog
+//   docker compose run --rm bsky-feedgen yarn probeWatchdog
 //
 // Takes a little over two minutes. Exits non-zero if either phase fails.
 

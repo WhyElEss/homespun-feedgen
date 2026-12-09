@@ -65,7 +65,7 @@ would consult if step 4 went sideways.
 
 **2. Point the new domain at the same tunnel.** Add the domain to your
 Cloudflare account, then in the *existing* tunnel add a Public Hostname:
-`feed.example.net` → Service `http://feedgen:3000`. Leave the old hostname in
+`feed.example.net` → Service `http://bsky-feedgen:3000`. Leave the old hostname in
 place. Both names now reach the same container.
 
 If you run a standby ([FAILOVER.md](FAILOVER.md)), give its tunnel a hostname on
@@ -85,7 +85,7 @@ deleting a DNS route; the next step is not.
 `.env`, then:
 
 ```bash
-docker compose run --rm feedgen yarn setupServiceDid
+docker compose run --rm bsky-feedgen yarn setupServiceDid
 ```
 
 It reads your current services from `plc.directory`, replaces only `bsky_fg`,

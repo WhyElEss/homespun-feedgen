@@ -9,7 +9,7 @@ import { generateSecret, otpauthUri, codeFor, verifyTotp } from '../src/adminTot
 
 const run = async () => {
   const account = process.argv[2] || process.env.FEEDGEN_ADMIN_USER || 'admin'
-  const issuer = process.env.FEEDGEN_HOSTNAME || 'feedgen'
+  const issuer = process.env.FEEDGEN_HOSTNAME || 'bsky-feedgen'
   const secret = generateSecret()
 
   // Prove the secret works before handing it over: a secret that does not
@@ -23,7 +23,7 @@ const run = async () => {
   process.stdout.write('\n=== NOTHING HAS BEEN SAVED ===\n')
   process.stdout.write('This cannot write .env: it runs inside the container, and .env is\n')
   process.stdout.write('not mounted into it. Copy the line below into .env ON THE HOST,\n')
-  process.stdout.write('then: docker compose up -d feedgen\n\n')
+  process.stdout.write('then: docker compose up -d bsky-feedgen\n\n')
 
   process.stdout.write(`FEEDGEN_ADMIN_TOTP_SECRET="${secret}"\n\n`)
 

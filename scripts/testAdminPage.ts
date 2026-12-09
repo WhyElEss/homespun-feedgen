@@ -1000,7 +1000,7 @@ const run = async () => {
   const chosen = textOf(app)
   check('...which hands over the exact .env line',
     chosen.includes('FEEDGEN_SUBSCRIPTION_ENDPOINT="wss://jet2.example"'))
-  check('...and the restart command', chosen.includes('docker compose up -d feedgen'))
+  check('...and the restart command', chosen.includes('docker compose up -d bsky-feedgen'))
   check('...saying plainly that the page cannot do it itself',
     chosen.includes('cannot restart itself'))
 
@@ -2144,7 +2144,7 @@ const run = async () => {
   signOut.handlers['click']()
   await settle()
   const login = textOf(app)
-  check('signing out shows the form', login.includes('feedgen admin'))
+  check('signing out shows the form', login.includes('bsky-feedgen admin'))
   const fields = find(app, 'input')
   check('...with a username, a password and a code field', fields.length === 3,
     fields.map((f) => f.attrs.placeholder || f.attrs.type).join(' / '))

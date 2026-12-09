@@ -27,7 +27,7 @@
 # run. Only two things take it off the list: it was done, or it was withheld.
 set -uo pipefail
 
-PROJECT="${AUTO_PURGE_PROJECT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../feedgen" 2>/dev/null && pwd)}"
+PROJECT="${AUTO_PURGE_PROJECT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../bsky-feedgen" 2>/dev/null && pwd)}"
 STATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATE="$STATE_DIR/auto-purge.state"
 WITHHELD="$STATE_DIR/auto-purge.withheld"
@@ -58,7 +58,7 @@ notify() {
     log "notify suppressed (throttled): $*"
     return
   fi
-  if curl -fsS -m 20 -H "Title: feedgen auto-purge" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1; then
+  if curl -fsS -m 20 -H "Title: bsky-feedgen auto-purge" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1; then
     { awk -v k="$key" '$1 != k' "$NOTIFIED" 2>/dev/null; echo "$key $now"; } > "$NOTIFIED.tmp" \
       && mv "$NOTIFIED.tmp" "$NOTIFIED"
   else

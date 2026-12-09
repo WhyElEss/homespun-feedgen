@@ -1,7 +1,10 @@
+name: bsky-feedgen
+
 services:
-  feedgen:
+  bsky-feedgen:
     build: .
-    container_name: feedgen
+    image: bsky-feedgen
+    container_name: bsky-feedgen
     restart: unless-stopped
     env_file: .env
     environment:
@@ -21,13 +24,13 @@ services:
         max-size: "10m"
         max-file: "5"
 
-  cloudflared-feedgen:
+  cloudflared-bsky-feedgen:
     image: cloudflare/cloudflared:latest
-    container_name: cloudflared-feedgen
+    container_name: cloudflared-bsky-feedgen
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN}
     logging: *logging
     depends_on:
-      - feedgen
+      - bsky-feedgen

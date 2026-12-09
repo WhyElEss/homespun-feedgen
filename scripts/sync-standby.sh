@@ -20,7 +20,7 @@
 set -uo pipefail
 
 STATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT="${FEEDGEN_PROJECT:-$(cd "$STATE_DIR/../feedgen" 2>/dev/null && pwd)}"
+PROJECT="${FEEDGEN_PROJECT:-$(cd "$STATE_DIR/../bsky-feedgen" 2>/dev/null && pwd)}"
 LOG="$STATE_DIR/sync-standby.log"
 STANDBY="${STANDBY:?set STANDBY=user@host}"
 STANDBY_KEY="${STANDBY_KEY:?set STANDBY_KEY=/path/to/key}"

@@ -19,11 +19,11 @@ const check = (name: string, cond: boolean, detail = '') => {
 }
 
 const SCRIPTS = __dirname
-const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-shell-'))
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-shell-'))
 const BIN = path.join(ROOT, 'bin')
 const FAKE = path.join(ROOT, 'fake')
 const CRON = path.join(ROOT, 'cron-tasks')
-const PROJECT = path.join(ROOT, 'feedgen')
+const PROJECT = path.join(ROOT, 'bsky-feedgen')
 const DATA = path.join(PROJECT, 'data')
 for (const d of [BIN, FAKE, CRON, DATA]) fs.mkdirSync(d, { recursive: true })
 
@@ -33,7 +33,7 @@ const bin = (name: string, body: string) =>
 bin('docker', `
 echo "$*" >> "$FAKE/docker.log"
 case "$*" in
-  *"config --services"*) [ -f "$FAKE/docker-down" ] && exit 1; echo feedgen; echo cloudflared ;;
+  *"config --services"*) [ -f "$FAKE/docker-down" ] && exit 1; echo bsky-feedgen; echo cloudflared-bsky-feedgen ;;
   *purgePosts*)
     [ -f "$FAKE/docker-down" ] && exit 1
     mode=x; feed=x; step=dry
@@ -47,8 +47,8 @@ case "$*" in
   *newest-cursor*)
     [ -f "$FAKE/docker-down" ] && exit 1
     cat "$FAKE/cursor" 2>/dev/null ;;
-  *"exec -T feedgen node -e"*) python3 -c "import sqlite3;sqlite3.connect('data/_bk.sqlite').execute('create table post(feed,indexedAt)').connection.commit()" ;;
-  *"exec -T feedgen node scripts/applyDeletes.js"*)
+  *"exec -T bsky-feedgen node -e"*) python3 -c "import sqlite3;sqlite3.connect('data/_bk.sqlite').execute('create table post(feed,indexedAt)').connection.commit()" ;;
+  *"exec -T bsky-feedgen node scripts/applyDeletes.js"*)
     [ -f "$FAKE/docker-down" ] && exit 1
     FEEDGEN_SQLITE_LOCATION="$STANDBY_DB" node "$SCRIPTS/applyDeletes.js" ;;
   *" logs "*) cat "$FAKE/service.log" 2>/dev/null ;;
@@ -498,7 +498,7 @@ const testIngest = () => {
   seen(2)
   check('a moving cursor says nothing', ingest().status === 0 && ntfy().length === 0)
   check('...and is read from the project next to cron-tasks',
-    lines(path.join(FAKE, 'docker.log')).some((l) => l.includes('compose exec -T feedgen node -e')))
+    lines(path.join(FAKE, 'docker.log')).some((l) => l.includes('compose exec -T bsky-feedgen node -e')))
   seen(3600)
   check('one stale reading says nothing', ingest().status !== 0 && ntfy().length === 0)
   ingest()
@@ -583,27 +583,27 @@ const testBackup = () => {
   }
   const whole = follow('whole box', path.join(ROOT, 'newhome'))
   check('its whole-box instructions work from anywhere',
-    whole.status === 0 && fs.existsSync(path.join(ROOT, 'newhome/feedgen/data/db.sqlite')) &&
-      fs.existsSync(path.join(ROOT, 'newhome/feedgen/.env')), whole.stderr)
+    whole.status === 0 && fs.existsSync(path.join(ROOT, 'newhome/bsky-feedgen/data/db.sqlite')) &&
+      fs.existsSync(path.join(ROOT, 'newhome/bsky-feedgen/.env')), whole.stderr)
 
   const home = path.join(ROOT, 'oldhome')
-  fs.mkdirSync(path.join(home, 'feedgen/data'), { recursive: true })
+  fs.mkdirSync(path.join(home, 'bsky-feedgen/data'), { recursive: true })
   for (const f of ['db.sqlite', 'db.sqlite-journal', 'db.sqlite-wal', 'db.sqlite-shm']) {
-    fs.writeFileSync(path.join(home, 'feedgen/data', f), 'stale')
+    fs.writeFileSync(path.join(home, 'bsky-feedgen/data', f), 'stale')
   }
   fake('docker.log')
   const only = follow('only the database', home)
   // A journal left by the old database would be replayed INTO the new one.
   check('restoring the database clears what the old one left',
-    only.status === 0 && fs.readdirSync(path.join(home, 'feedgen/data')).join() === 'db.sqlite' &&
-      read(path.join(home, 'feedgen/data/db.sqlite')) !== 'stale',
-    `${only.stderr} ${fs.readdirSync(path.join(home, 'feedgen/data')).join()}`)
+    only.status === 0 && fs.readdirSync(path.join(home, 'bsky-feedgen/data')).join() === 'db.sqlite' &&
+      read(path.join(home, 'bsky-feedgen/data/db.sqlite')) !== 'stale',
+    `${only.stderr} ${fs.readdirSync(path.join(home, 'bsky-feedgen/data')).join()}`)
   const calls = lines(path.join(FAKE, 'docker.log'))
   check('...between a stop and a start', /stop/.test(calls[0] ?? '') && /start/.test(calls[calls.length - 1] ?? ''), calls.join(';'))
 
-  fs.copyFileSync(path.join(SCRIPTS, 'feedgen-backup.sh'), path.join(CRON, 'feedgen-backup.sh'))
+  fs.copyFileSync(path.join(SCRIPTS, 'bsky-feedgen-backup.sh'), path.join(CRON, 'bsky-feedgen-backup.sh'))
   fs.rmSync(path.join(PROJECT, '.env'))
-  sh(path.join(CRON, 'feedgen-backup.sh'), { env: { NTFY_URL: 'https://n.example' } })
+  sh(path.join(CRON, 'bsky-feedgen-backup.sh'), { env: { NTFY_URL: 'https://n.example' } })
   check('a failed nightly is reported to the server that was named',
     ntfy().length === 1 && ntfy()[0].includes('https://n.example/topic'), ntfy().join(';'))
 }

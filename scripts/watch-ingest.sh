@@ -15,13 +15,13 @@
 #   */5 * * * * NTFY_TOPIC=your-topic /bin/bash /path/to/cron-tasks/watch-ingest.sh
 #
 # The project is found next to cron-tasks/ (…/cron-tasks/watch-ingest.sh ->
-# …/feedgen), or named in WATCH_INGEST_PROJECT. Two readings in a row past the
+# …/bsky-feedgen), or named in WATCH_INGEST_PROJECT. Two readings in a row past the
 # limit before it speaks, so a restart that is still catching up is not an
 # alarm; then at most every six hours while it lasts, and once when it moves.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT="${WATCH_INGEST_PROJECT:-$(cd "$HERE/../feedgen" 2>/dev/null && pwd)}"
+PROJECT="${WATCH_INGEST_PROJECT:-$(cd "$HERE/../bsky-feedgen" 2>/dev/null && pwd)}"
 STATE="$HERE/watch-ingest.state"
 MAX_AGE="${WATCH_INGEST_MAX_AGE:-600}"  # seconds; live ingest runs 1-2 s behind
 MISSES="${WATCH_INGEST_MISSES:-2}"
@@ -40,7 +40,7 @@ save() { echo "$FAILS $SINCE $TOLD" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"; 
 # Short reasons only: an ntfy topic is readable by anyone who knows its name.
 notify() {
   [ -n "$NTFY_TOPIC" ] || return 0
-  curl -fsS -m 20 -H "Title: feedgen ingest" -H "Priority: high" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1
+  curl -fsS -m 20 -H "Title: bsky-feedgen ingest" -H "Priority: high" -d "$*" "$NTFY_URL/$NTFY_TOPIC" >/dev/null 2>&1
 }
 
 # The newest cursor of ANY endpoint: a cursor is the time of an event on every
@@ -50,7 +50,7 @@ notify() {
 # hosts have no sqlite3.
 CURSOR=""
 if [ -d "$PROJECT" ]; then
-  CURSOR=$(cd "$PROJECT" && docker compose exec -T feedgen node -e '
+  CURSOR=$(cd "$PROJECT" && docker compose exec -T bsky-feedgen node -e '
     const db = require("better-sqlite3")(process.env.FEEDGEN_SQLITE_LOCATION, { readonly: true })
     console.log(db.prepare("select max(cursor) c from sub_state").get().c ?? "")
   ' newest-cursor 2>/dev/null < /dev/null | tail -n 1)

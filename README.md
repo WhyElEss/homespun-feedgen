@@ -1,4 +1,4 @@
-# homespun-feedgen
+# bsky-feedgen
 
 Self-hosted [Bluesky feed generator](https://github.com/bluesky-social/feed-generator) tuned for small boxes — a Raspberry Pi is plenty. Born from migrating a live vinyl-community feed off SkyFeed without losing a single subscriber; generalized so you can do the same.
 
@@ -18,8 +18,8 @@ Everything below assumes Docker + the compose plugin on a 64-bit host (`uname -m
 ## Quickstart (new feed)
 
 ```bash
-git clone https://github.com/WhyElEss/homespun-feedgen.git
-cd homespun-feedgen
+git clone https://github.com/WhyElEss/bsky-feedgen.git
+cd bsky-feedgen
 
 cp .env.example .env        # fill in: hostname, publisher DID, service DID
 chmod 600 .env
@@ -27,8 +27,8 @@ mkdir -p data
 cp filters.example.json data/filters.json   # declare your feeds here
 sudo chown -R 1000:1000 data   # the service runs as uid 1000, not as root
 
-docker compose up -d --build feedgen
-docker compose logs -f feedgen
+docker compose up -d --build bsky-feedgen
+docker compose logs -f bsky-feedgen
 # expect: "filters: my-feed (…) — N include / M exclude patterns, …"
 #         "algos: serving 1 feed(s): my-feed"
 #         "jetstream: connecting to wss://..."
@@ -36,7 +36,7 @@ docker compose logs -f feedgen
 
 Which feeds exist is decided by `data/filters.json`, not by the environment: every key under `feeds` is one feed, and the key is the record key you publish it under.
 
-The image is built in two stages: dependencies are installed and the TypeScript compiled in the full `node` image, and what ships is `node:*-slim` with the result — about 360 MB instead of 1.3–1.6 GB, with no compiler, yarn cache or build headers inside. The service runs the compiled `dist/index.js` (measured under load: about 240 MiB resident, against about 560 under ts-node); the tools (`yarn purgePosts`, `yarn whyNot`, …) still run through ts-node, so yarn and the dev dependencies stay in the image. The test suites run in either stage, except `test:shell` and `test:adminpds`, whose harnesses use python3 — run those in the build stage (`docker build --target build -t feedgen:build .`), and `test:config`, which reads files the image deliberately leaves out: mount `Dockerfile`, `.dockerignore`, `docker-compose.yml` and `.env.example` into `/app` read-only.
+The image is built in two stages: dependencies are installed and the TypeScript compiled in the full `node` image, and what ships is `node:*-slim` with the result — about 360 MB instead of 1.3–1.6 GB, with no compiler, yarn cache or build headers inside. The service runs the compiled `dist/index.js` (measured under load: about 240 MiB resident, against about 560 under ts-node); the tools (`yarn purgePosts`, `yarn whyNot`, …) still run through ts-node, so yarn and the dev dependencies stay in the image. The test suites run in either stage, except `test:shell` and `test:adminpds`, whose harnesses use python3 — run those in the build stage (`docker build --target build -t bsky-feedgen:build .`), and `test:config`, which reads files the image deliberately leaves out: mount `Dockerfile`, `.dockerignore`, `docker-compose.yml` and `.env.example` into `/app` read-only.
 
 ### Expose it
 
@@ -47,8 +47,8 @@ That address is the only load-bearing use of `FEEDGEN_HOSTNAME`: `setupServiceDi
 #### Cloudflare Tunnel — the tested path, needs a domain
 
 1. Cloudflare dashboard → **Networking → Tunnels → Create a tunnel** (type **Cloudflared**). On the environment screen pick **Docker** and copy only the token string after `--token` into `.env` as `TUNNEL_TOKEN`.
-2. `docker compose up -d cloudflared-feedgen` — the tunnel goes **Healthy**.
-3. Add a route (Published application): your subdomain + domain, Service URL **`http://feedgen:3000`**.
+2. `docker compose up -d cloudflared-bsky-feedgen` — the tunnel goes **Healthy**.
+3. Add a route (Published application): your subdomain + domain, Service URL **`http://bsky-feedgen:3000`**.
 4. Check: `curl https://feed.example.com/xrpc/app.bsky.feed.describeFeedGenerator`
 
 A **named** tunnel needs a domain on your Cloudflare account. This is the configuration this project actually runs on, and the one the rest of the README assumes.
@@ -61,7 +61,7 @@ A domain is **not** a protocol requirement — a hostname handed to you by a pro
 - **Fly.io** — `yourapp.fly.dev`, with a volume for `data/`;
 - any small VPS or PaaS that gives you a fixed subdomain and terminates TLS for you.
 
-Drop the `cloudflared-feedgen` service from `docker-compose.yml`, put whatever that provider gives you in `FEEDGEN_HOSTNAME`, and point it at the container's port 3000. Everything else in this README is unchanged.
+Drop the `cloudflared-bsky-feedgen` service from `docker-compose.yml`, put whatever that provider gives you in `FEEDGEN_HOSTNAME`, and point it at the container's port 3000. Everything else in this README is unchanged.
 
 **Only the Cloudflare path above is tested here.** The alternatives satisfy the requirement as stated; none of them has been run against this project, so treat them as directions rather than recipes.
 
@@ -86,13 +86,13 @@ Possible, planned for, and undramatic — **[DOMAIN-MOVE.md](DOMAIN-MOVE.md)** i
 Adds a `#bsky_fg` service entry to your account's DID document, so the feed survives future domain moves. Needs your MAIN account password (not an app password) and a code sent to the account email; email-2FA sign-in codes are handled.
 
 ```bash
-docker compose run --rm feedgen yarn setupServiceDid
+docker compose run --rm bsky-feedgen yarn setupServiceDid
 ```
 
 ### Publish
 
 ```bash
-docker compose run --rm feedgen yarn publishFeed
+docker compose run --rm bsky-feedgen yarn publishFeed
 # recordName must equal the feed's key in data/filters.json
 ```
 
@@ -126,14 +126,14 @@ Then:
 2. Port your SkyFeed blocks: the positive regex block → `includePatterns`, each inverted block → an entry in `excludePatterns`, a `did` input block → `includeDids`, a "remove by list" block → `excludeListUri`, `firehoseSeconds` → `retention`. Copy each block's `target` onto the pattern. Replies and reposts need nothing (dropped automatically / never indexed).
    **Strip the leading `(?i)`** from SkyFeed patterns — it is Python/Go syntax and a `SyntaxError` in JS under the `u` flag, so the service will not start. The default `iu` flags already make patterns case-insensitive.
 3. Run the stack (steps above, including `setupServiceDid`) and let the database fill for a day — until then SkyFeed keeps serving the feed; there is no downtime window.
-4. Flip the record: `docker compose run --rm feedgen yarn repointFeed <rkey>` — copies the original and its avatar to `data/record-backup-<stamp>/`, changes only its `did` to your service DID (name, description, avatar, createdAt stay), drops the `skyfeedBuilder` block, and makes you type the rkey before writing.
+4. Flip the record: `docker compose run --rm bsky-feedgen yarn repointFeed <rkey>` — copies the original and its avatar to `data/record-backup-<stamp>/`, changes only its `did` to your service DID (name, description, avatar, createdAt stay), drops the `skyfeedBuilder` block, and makes you type the rkey before writing.
 5. Verify: `curl "https://public.api.bsky.app/xrpc/app.bsky.feed.getFeedGenerator?feed=at://<did>/app.bsky.feed.generator/<rkey>"` → `"isOnline": true, "isValid": true`, likeCount intact.
 6. Leave the feed alone in SkyFeed. Do not tidy it up.
 
 If the record does get deleted anyway:
 
 ```bash
-docker compose run --rm feedgen yarn restoreFeed <rkey>
+docker compose run --rm bsky-feedgen yarn restoreFeed <rkey>
 ```
 
 It recreates the record at the same rkey from `data/feed-record-backup-<rkey>.json`, re-uploads the avatar from `data/feed-avatar-<rkey>.bin`, carries over everything else the record held, and points it at your service in the same write. It writes only where the PDS says there is no record. Subscribers' pins and likes live in *their* repos and survive the outage — move fast and most of the audience never notices. Expect feed *search* to take longer to recover than the feed itself.
@@ -242,7 +242,7 @@ Worth knowing:
 
 ```bash
 # why is/isn't a post in the feed?
-docker compose run --rm feedgen yarn whyNot "https://bsky.app/profile/<handle>/post/<rkey>"
+docker compose run --rm bsky-feedgen yarn whyNot "https://bsky.app/profile/<handle>/post/<rkey>"
 
 # run the cleanup automatically whenever filters or the moderation list change
 # (host cron, every 5 min; see the notes below before enabling)
@@ -259,22 +259,22 @@ docker compose run --rm feedgen yarn whyNot "https://bsky.app/profile/<handle>/p
 */10 * * * * STANDBY=user@standby.example STANDBY_KEY=/path/to/key /bin/bash /path/to/cron-tasks/sync-standby.sh
 
 # measure a candidate pattern against what a feed already holds, before saving it
-docker compose run --rm feedgen yarn probeCorpus --feed <rkey> --pattern '\bscreen\s?shots?\b'
-docker compose run --rm feedgen yarn probeCorpus --feed <rkey> --spec /data/probe.json
+docker compose run --rm bsky-feedgen yarn probeCorpus --feed <rkey> --pattern '\bscreen\s?shots?\b'
+docker compose run --rm bsky-feedgen yarn probeCorpus --feed <rkey> --spec /data/probe.json
 
 # clean junk out of a feed (dry run unless you add --apply)
-docker compose run --rm feedgen yarn purgePosts --rejected   # what the current filters would no longer accept
-docker compose run --rm feedgen yarn purgePosts --blocked    # authors now on the moderation list
-docker compose run --rm feedgen yarn purgePosts --author @someone.bsky.social
-docker compose run --rm feedgen yarn purgePosts --uri "https://bsky.app/profile/<handle>/post/<rkey>"
+docker compose run --rm bsky-feedgen yarn purgePosts --rejected   # what the current filters would no longer accept
+docker compose run --rm bsky-feedgen yarn purgePosts --blocked    # authors now on the moderation list
+docker compose run --rm bsky-feedgen yarn purgePosts --author @someone.bsky.social
+docker compose run --rm bsky-feedgen yarn purgePosts --uri "https://bsky.app/profile/<handle>/post/<rkey>"
 
 # feed serves stale posts? measure Jetstream instance lag, switch instance in .env
 # (it connects WITHOUT a cursor: a host that serves live posts but has stopped
 #  replaying from yours still looks healthy here — watch-ingest.sh catches that)
-docker compose run --rm feedgen node scripts/probeJetstream.js
+docker compose run --rm bsky-feedgen node scripts/probeJetstream.js
 
 # feed stopped filling with the service still running? prove the reconnect works
-docker compose run --rm feedgen yarn probeWatchdog
+docker compose run --rm bsky-feedgen yarn probeWatchdog
 
 # retro-capture posts after widening filters: stop, rewind cursor, start —
 # Jetstream replays the window; duplicates are impossible (INSERT ... ON CONFLICT DO NOTHING).
@@ -292,21 +292,21 @@ docker compose run --rm feedgen yarn probeWatchdog
 #  * Rows carry the event's own timestamp, so replayed posts land in their true
 #    position in the feed rather than on top of it. Rewinding further back than
 #    a feed's retention window therefore achieves nothing.
-docker compose stop feedgen
-docker compose run --rm --no-deps feedgen node -e "
+docker compose stop bsky-feedgen
+docker compose run --rm --no-deps bsky-feedgen node -e "
   const db=require('better-sqlite3')('/data/db.sqlite');
   db.prepare('update sub_state set cursor=? where service=?')
     .run(Date.parse('2026-07-29T11:00:00Z')*1000,
          process.env.FEEDGEN_SUBSCRIPTION_ENDPOINT)"
-docker compose start feedgen
+docker compose start bsky-feedgen
 
 # replace a feed's avatar (name the rkeys, or omit them for every feed that has a logo file)
 cp new-logo.png data/feed-logo-<rkey>.png
-docker compose run --rm feedgen yarn setFeedAvatar <rkey>
+docker compose run --rm bsky-feedgen yarn setFeedAvatar <rkey>
 
 # edit a feed's description (everything else on the record is carried over)
 $EDITOR data/feed-description-<rkey>.txt
-docker compose run --rm feedgen yarn setFeedDescription <rkey>
+docker compose run --rm bsky-feedgen yarn setFeedDescription <rkey>
 
 # full backup: database, project (with .env), data/, feed records, PLC document,
 # docker state and a checksum manifest. Service keeps running.
@@ -314,7 +314,7 @@ docker compose run --rm feedgen yarn setFeedDescription <rkey>
 bash scripts/backupAll.sh ~/backups
 
 # just the database, without stopping the service (consistent snapshot of a live SQLite file)
-docker compose exec feedgen node -e "
+docker compose exec bsky-feedgen node -e "
   const D=require('better-sqlite3');
   new D('/data/db.sqlite',{readonly:true}).backup('/data/_bk.sqlite')
     .then(()=>process.exit(0)).catch(e=>{console.error(e);process.exit(1)})"
@@ -412,15 +412,24 @@ A secret that becomes unreadable refuses logins rather than quietly dropping to 
 >
 > A second trap in the same code path: `agent.com.atproto.sync.getBlob` fails against `bsky.social`, which answers with a **302 to the account's real PDS host** that the XRPC client does not follow. Fetch the blob over plain HTTP with redirects enabled instead. Set `PDS_URL` if you are not on `bsky.social`.
 
+## Upgrading from the `feedgen` service names
+
+The project was called `homespun-feedgen`. Its compose project, service, image and containers are now all `bsky-feedgen` (the tunnel is `cloudflared-bsky-feedgen`), and the nightly backup script is `bsky-feedgen-backup.sh`, writing `bsky-feedgen-<stamp>` bundles. The `FEEDGEN_*` settings in `.env` are unchanged. An existing install moves over like this:
+
+1. **Before** pulling, stop and remove the old containers with the old files: `docker compose down`. `data/` is a plain folder and is not touched.
+2. Pull, then `docker compose up -d --build`.
+3. In the tunnel's route, change the Service URL from `http://feedgen:3000` to **`http://bsky-feedgen:3000`**. Until you do, the tunnel cannot find the service. To have no gap at all, add `feedgen` as a network alias of the `bsky-feedgen` service in `docker-compose.yml` for the time between steps 2 and 3, and remove it afterwards.
+4. In your crontab, replace `feedgen-backup.sh` with `bsky-feedgen-backup.sh`. Existing `feedgen-<stamp>` bundles are no longer counted or pruned. Rename them to `bsky-feedgen-<stamp>` to keep them in the rotation.
+
 ## Upgrading to the non-root image
 
 The container used to run as root and left root-owned files in `data/`. It now runs as uid 1000, and stops at startup with the command to run if it cannot write there. Do it while the service is stopped:
 
 ```bash
-docker compose build --pull feedgen
-docker compose stop feedgen
+docker compose build --pull bsky-feedgen
+docker compose stop bsky-feedgen
 sudo chown -R 1000:1000 data
-docker compose up -d feedgen
+docker compose up -d bsky-feedgen
 ```
 
 `docker-compose.yml` now publishes port 3000 to the machine itself only. If something of yours used it over the LAN, reach it through the tunnel instead.
@@ -433,12 +442,12 @@ Releases before multi-feed support ran one feed named by `FEEDGEN_SHORTNAME`. To
 2. Rewrite `data/filters.json` into the `{"feeds": {...}}` shape, using that same value as the key. A legacy flat config still loads (with a warning), so this can happen after the upgrade rather than during it.
 3. Rehearse the database migration on a copy before running it for real:
    ```bash
-   docker compose stop feedgen
+   docker compose stop bsky-feedgen
    cp data/db.sqlite data/rehearsal.sqlite
    docker compose run --rm -e FEEDGEN_SQLITE_LOCATION=/data/rehearsal.sqlite \
-     feedgen yarn checkMigration
+     bsky-feedgen yarn checkMigration
    rm data/rehearsal.sqlite*
-   docker compose start feedgen
+   docker compose start bsky-feedgen
    ```
    It prints the resulting schema, the row count per feed, and fails loudly if the row count changed.
 4. `yarn migrateFeed` and `yarn restoreFeed` were replaced by `yarn repointFeed <rkey>` and `yarn restoreFeed <rkey>`, which take the feed as an argument instead of reading `FEEDGEN_SHORTNAME`. The new `restoreFeed` re-uploads the avatar from `data/feed-avatar-<rkey>.bin` rather than reusing the old blob reference — the old reference is dead once a record has been deleted.

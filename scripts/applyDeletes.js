@@ -2,7 +2,7 @@
 // database of a running service. The receiving half of sync-standby.sh; run by
 // accept-standby.sh inside the container:
 //
-//   docker compose exec -T feedgen node scripts/applyDeletes.js < list
+//   docker compose exec -T bsky-feedgen node scripts/applyDeletes.js < list
 //
 // The same list arrives again and again until it ages out, so a line that is
 // not stored is the normal case. Says "unchanged" or "deleted <n>".

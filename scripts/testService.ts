@@ -17,7 +17,7 @@ const check = (name: string, cond: boolean, detail = '') => {
   console.log(`  ${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? `  [${detail}]` : ''}`)
 }
 
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-service-'))
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-service-'))
 const DB = path.join(TMP, 'db.sqlite')
 const FILTERS = path.join(TMP, 'filters.json')
 const PORT = 34567

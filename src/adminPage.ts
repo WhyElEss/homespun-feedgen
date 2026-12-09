@@ -18,7 +18,7 @@ export const ADMIN_PAGE = `<!doctype html>
      nothing this page touches should tell anyone that this admin URL exists, or
      who is reading it. Covers the links out to bsky.app added below. -->
 <meta name="referrer" content="no-referrer">
-<title>feedgen admin</title>
+<title>bsky-feedgen admin</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
@@ -634,7 +634,7 @@ export const ADMIN_PAGE = `<!doctype html>
     user.setAttribute('id', 'user');
     input.setAttribute('id', 'pass');
     var form = h('form', { class: 'login card pad' }, [
-      h('h1', { text: 'feedgen admin' }),
+      h('h1', { text: 'bsky-feedgen admin' }),
       h('p', { text: 'Config and status for the feed generator.' }),
       h('label', { class: 'flabel', for: 'user', text: 'Username' }), user,
       h('label', { class: 'flabel', for: 'pass', text: 'Password' }), input,
@@ -782,7 +782,7 @@ export const ADMIN_PAGE = `<!doctype html>
 
     stampEl = h('span', { class: 'small muted' });
     root.appendChild(h('header', {}, [
-      h('h1', { text: 'feedgen admin' }),
+      h('h1', { text: 'bsky-feedgen admin' }),
       h('span', { class: 'mono muted', text: s.box.name }),
       boxPill,
       h('span', { class: 'spacer' }, []),
@@ -3787,7 +3787,7 @@ export const ADMIN_PAGE = `<!doctype html>
           jetstream.chosen.replace(/^wss:\\/\\//, '') + ', on this box:' }),
         h('pre', { class: 'cmd', text:
           'FEEDGEN_SUBSCRIPTION_ENDPOINT="' + jetstream.chosen + '"' }),
-        h('pre', { class: 'cmd', text: 'docker compose up -d feedgen' }),
+        h('pre', { class: 'cmd', text: 'docker compose up -d bsky-feedgen' }),
         h('p', { class: 'small muted', text:
           'The first line replaces the existing one in .env. This page cannot do ' +
           'either step: the endpoint is read once at startup, .env is not mounted ' +

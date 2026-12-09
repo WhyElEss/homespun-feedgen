@@ -6,7 +6,7 @@ import { writeFilters, validateFilters } from '../src/filter'
 
 // Covers the config side channel and the atomic write behind it.
 
-const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-admin-'))
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-admin-'))
 const FILTERS = path.join(TMP, 'filters.json')
 
 const good = {

@@ -1,9 +1,9 @@
 {
-  "name": "homespun-feedgen",
+  "name": "bsky-feedgen",
   "version": "1.0.0",
   "description": "Self-hosted Bluesky feed generator for small boxes (Raspberry Pi): Jetstream, SQLite, hot-reloadable JSON filters, Cloudflare Tunnel \u2014 with a SkyFeed migration kit",
   "main": "index.js",
-  "repository": "git@github.com:WhyElEss/homespun-feedgen.git",
+  "repository": "git@github.com:WhyElEss/bsky-feedgen.git",
   "author": "dholms <dtholmgren@gmail.com>",
   "license": "MIT",
   "scripts": {

@@ -95,7 +95,7 @@ check('.env.example starts on one of them',
   hosts.includes(file('.env.example').match(/^FEEDGEN_SUBSCRIPTION_ENDPOINT="(.*)"/m)?.[1] ?? ''))
 
 console.log('\n── a data directory that cannot be written')
-const ro = fs.mkdtempSync(path.join(os.tmpdir(), 'feedgen-ro-'))
+const ro = fs.mkdtempSync(path.join(os.tmpdir(), 'bsky-feedgen-ro-'))
 const r = spawnSync(process.execPath, ['-r', 'ts-node/register', path.join(ROOT, 'src/index.ts')], {
   encoding: 'utf8', timeout: 60000,
   env: { ...process.env, FEEDGEN_SQLITE_LOCATION: path.join(ro, 'missing', 'db.sqlite') },

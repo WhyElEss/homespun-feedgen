@@ -370,7 +370,7 @@ export const ROOT_PAGE = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="robots" content="noindex, nofollow">
-<title>feedgen</title>
+<title>bsky-feedgen</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
