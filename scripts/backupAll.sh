@@ -14,8 +14,8 @@
 #                     compose file, which is the bsky-feedgen service in the shipped layout)
 #   output-parent-dir default: ~/backups
 #
-# CONTAINS SECRETS: .env and the resolved compose config carry your tunnel
-# token and any app passwords. Keep the output off anything public.
+# CONTAINS SECRETS: .env and the resolved compose config carry the admin
+# password hash and any app passwords. Keep the output off anything public.
 set -euo pipefail
 
 PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -234,8 +234,10 @@ the service writes to it produces a torn file, and the \`db.sqlite\` beside this
 file is a consistent snapshot taken through SQLite's own backup API. The
 per-sweep \`db-backup-purge-*.sqlite\` copies are left out for size.
 
-\`.env\` comes back with the tarball, so the tunnel and service DID work with
-no further setup.
+\`.env\` comes back with the tarball, so the service DID works with no further
+setup. The tunnel is not in this bundle: it runs from its own folder,
+\`cloudflared-bsky-feedgen\` (see the README), and its token can be copied
+again from the Cloudflare dashboard.
 
 ## Restore only the database
 

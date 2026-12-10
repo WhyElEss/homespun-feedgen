@@ -46,8 +46,38 @@ That address is the only load-bearing use of `FEEDGEN_HOSTNAME`: `setupServiceDi
 
 #### Cloudflare Tunnel — the tested path, needs a domain
 
-1. Cloudflare dashboard → **Networking → Tunnels → Create a tunnel** (type **Cloudflared**). On the environment screen pick **Docker** and copy only the token string after `--token` into `.env` as `TUNNEL_TOKEN`.
-2. `docker compose up -d cloudflared-bsky-feedgen` — the tunnel goes **Healthy**.
+The tunnel is not part of this project's compose file. It runs from its own folder, `cloudflared-bsky-feedgen`, next to the project folder, and joins the project's network `bsky-feedgen_default` (start the project once first, so the network exists).
+
+1. Cloudflare dashboard → **Networking → Tunnels → Create a tunnel** (type **Cloudflared**). On the environment screen pick **Docker** and copy only the token string after `--token`.
+2. Make the folder and its two files:
+
+   ```bash
+   mkdir ../cloudflared-bsky-feedgen && cd ../cloudflared-bsky-feedgen
+   printf 'TUNNEL_TOKEN="%s"\n' 'ey...' > .env && chmod 600 .env
+   cat > docker-compose.yml <<'YAML'
+   services:
+     cloudflared:
+       image: cloudflare/cloudflared:latest
+       container_name: cloudflared-bsky-feedgen
+       restart: unless-stopped
+       command: tunnel --no-autoupdate run
+       environment:
+         TUNNEL_TOKEN: ${TUNNEL_TOKEN}
+       networks:
+         - bsky-feedgen_default
+       logging:
+         driver: json-file
+         options:
+           max-size: "10m"
+           max-file: "5"
+   networks:
+     bsky-feedgen_default:
+       external: true
+   YAML
+   docker compose up -d
+   ```
+
+   The tunnel goes **Healthy**.
 3. Add a route (Published application): your subdomain + domain, Service URL **`http://bsky-feedgen:3000`**.
 4. Check: `curl https://feed.example.com/xrpc/app.bsky.feed.describeFeedGenerator`
 
@@ -61,7 +91,7 @@ A domain is **not** a protocol requirement — a hostname handed to you by a pro
 - **Fly.io** — `yourapp.fly.dev`, with a volume for `data/`;
 - any small VPS or PaaS that gives you a fixed subdomain and terminates TLS for you.
 
-Drop the `cloudflared-bsky-feedgen` service from `docker-compose.yml`, put whatever that provider gives you in `FEEDGEN_HOSTNAME`, and point it at the container's port 3000. Everything else in this README is unchanged.
+Skip the tunnel folder, put whatever that provider gives you in `FEEDGEN_HOSTNAME`, and point it at the container's port 3000. Everything else in this README is unchanged.
 
 **Only the Cloudflare path above is tested here.** The alternatives satisfy the requirement as stated; none of them has been run against this project, so treat them as directions rather than recipes.
 
@@ -412,9 +442,18 @@ A secret that becomes unreadable refuses logins rather than quietly dropping to 
 >
 > A second trap in the same code path: `agent.com.atproto.sync.getBlob` fails against `bsky.social`, which answers with a **302 to the account's real PDS host** that the XRPC client does not follow. Fetch the blob over plain HTTP with redirects enabled instead. Set `PDS_URL` if you are not on `bsky.social`.
 
+## Moving the tunnel to its own folder
+
+Up to this change the tunnel was a second service, `cloudflared-bsky-feedgen`, in this project's `docker-compose.yml`. It now runs from its own folder, so the project and the tunnel are separate compose projects. An existing install moves over like this; the public address is down for the few seconds between steps 2 and 3:
+
+1. Make the `cloudflared-bsky-feedgen` folder as in **Cloudflare Tunnel** above, with the `TUNNEL_TOKEN` line from the project's `.env`. Do not start it yet.
+2. `docker rm -f cloudflared-bsky-feedgen` (the old container has the same name).
+3. In the new folder: `docker compose up -d`. The tunnel's route stays `http://bsky-feedgen:3000`.
+4. Pull the project and remove `TUNNEL_TOKEN` from its `.env`. The next `docker compose up -d` there recreates `bsky-feedgen` once, because its environment changed; until then the old container keeps running with the token it was started with.
+
 ## Upgrading from the `feedgen` service names
 
-The project was called `homespun-feedgen`. Its compose project, service, image and containers are now all `bsky-feedgen` (the tunnel is `cloudflared-bsky-feedgen`), and the nightly backup script is `bsky-feedgen-backup.sh`, writing `bsky-feedgen-<stamp>` bundles. The `FEEDGEN_*` settings in `.env` are unchanged. An existing install moves over like this:
+The project was called `homespun-feedgen`. Its compose project, service, image and containers are now all `bsky-feedgen`, and the nightly backup script is `bsky-feedgen-backup.sh`, writing `bsky-feedgen-<stamp>` bundles. The `FEEDGEN_*` settings in `.env` are unchanged. An existing install moves over like this:
 
 1. **Before** pulling, stop and remove the old containers with the old files: `docker compose down`. `data/` is a plain folder and is not touched.
 2. Pull, then `docker compose up -d --build`.

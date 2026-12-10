@@ -1,5 +1,9 @@
 name: bsky-feedgen
 
+# The Cloudflare Tunnel is not part of this project: it runs from its own
+# folder (cloudflared-bsky-feedgen, see README) and joins this project's
+# network, bsky-feedgen_default, to reach the service as bsky-feedgen:3000.
+
 services:
   bsky-feedgen:
     build: .
@@ -17,20 +21,10 @@ services:
       # Docker network and does not use this; published to the LAN it would be a
       # way past the tunnel, where a visitor's address can be made up.
       - "127.0.0.1:3000:3000"
-    logging: &logging
+    logging:
       # Docker keeps container logs forever unless told otherwise.
       driver: json-file
       options:
         max-size: "10m"
         max-file: "5"
 
-  cloudflared-bsky-feedgen:
-    image: cloudflare/cloudflared:latest
-    container_name: cloudflared-bsky-feedgen
-    restart: unless-stopped
-    command: tunnel --no-autoupdate run
-    environment:
-      TUNNEL_TOKEN: ${TUNNEL_TOKEN}
-    logging: *logging
-    depends_on:
-      - bsky-feedgen

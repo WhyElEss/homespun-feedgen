@@ -25,8 +25,8 @@ check('the port is published to this machine only',
   /- "127\.0\.0\.1:3000:3000"/.test(compose) && !/- "3000:3000"/.test(compose))
 const services = compose.split(/\n(?=  [a-z])/).slice(1)
 check('every service has a bounded log',
-  services.length === 2 && services.every((s) => (/max-size:/.test(s) && /max-file:/.test(s)) || /logging: \*logging/.test(s)), `${services.length} services`)
-check('the tunnel runs cloudflared:latest', /image: cloudflare\/cloudflared:latest/.test(compose))
+  services.length === 1 && services.every((s) => (/max-size:/.test(s) && /max-file:/.test(s)) || /logging: \*logging/.test(s)), `${services.length} services`)
+check('the tunnel is not in this file (it has its own folder)', !/cloudflared/.test(compose))
 
 console.log('\n── Dockerfile')
 const docker = code('Dockerfile')

@@ -33,7 +33,7 @@ const bin = (name: string, body: string) =>
 bin('docker', `
 echo "$*" >> "$FAKE/docker.log"
 case "$*" in
-  *"config --services"*) [ -f "$FAKE/docker-down" ] && exit 1; echo bsky-feedgen; echo cloudflared-bsky-feedgen ;;
+  *"config --services"*) [ -f "$FAKE/docker-down" ] && exit 1; echo bsky-feedgen ;;
   *purgePosts*)
     [ -f "$FAKE/docker-down" ] && exit 1
     mode=x; feed=x; step=dry

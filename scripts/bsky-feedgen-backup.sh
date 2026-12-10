@@ -15,7 +15,7 @@
 # box, with per-box differences supplied by cron — the same arrangement
 # auto-purge.sh uses for its ntfy topic.
 #
-# BACKUPS CONTAIN .env, AND THEREFORE THE TUNNEL TOKEN. The directory is forced
+# BACKUPS CONTAIN .env, AND THEREFORE THE ADMIN PASSWORD HASH. The directory is forced
 # to mode 700 below, and these bundles must never be copied anywhere public.
 set -uo pipefail
 
